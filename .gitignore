@@ -54,8 +54,6 @@ dkms.conf
 # debug information files
 *.dwo
 
-# Streamer.bot local update tokens & downloads
+# Streamer.bot local plugin data, tokens & update downloads
+plugins/
 github_token.txt
-*_Updates/github_token.txt
-Bankheist_Updates/
-
