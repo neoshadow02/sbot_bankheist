@@ -35,7 +35,7 @@ Ein mehrsprachiges Bankraub-Minigame für **Streamer.bot** (`C# Inline Code`) mi
 - [🚀 Schnellstart & Installation (1-Klick-Import)](#-schnellstart--installation-1-klick-import)
 - [📁 Plugin-Ablagestruktur](#-plugin-ablagestruktur)
 - [🎮 Chat-Befehle](#-chat-befehle)
-- [⚙️ Konfigurations-Referenz](#-konfigurations-referenz)
+- [⚙️ Konfigurations-Referenz](#konfigurations-referenz)
 - [🪙 StreamElements-Daten finden](#-streamelements-daten-finden)
 - [🌍 Mehrsprachigkeit (8 Sprachen + `custom`)](#-mehrsprachigkeit-8-sprachen--custom)
 - [🔄 Update-System (`update.sb` vs. `import.sb`)](#-update-system-updatesb-vs-importsb)
@@ -248,6 +248,7 @@ Alle lokalen Dateien dieses Plugins liegen einheitlich unter `<Streamer.bot-Ordn
 
 ---
 
+<a id="konfigurations-referenz"></a>
 ## ⚙️ Konfigurations-Referenz
 
 | Variable / Argument | Standardwert | Beschreibung |
@@ -275,6 +276,8 @@ Alle lokalen Dateien dieses Plugins liegen einheitlich unter `<Streamer.bot-Ordn
 | `heistDebugApiErrors` | `false` | `true` aktiviert ausführliche Debug-Logs (`[Bankheist Debug]`) im Streamer.bot-Log |
 | `heistCheckForUpdates` | `true` | `true` aktiviert die automatische Update-Prüfung über GitHub Releases (1× alle 24h / `CheckForUpdate()`) |
 | `heistUpdateNotifyChat` | `true` | `true` sendet bei gefundenem Update zusätzlich einmalig pro Tag eine Chat-Nachricht (`false` = nur Streamer.bot-Log) |
+
+> **Rollen-Priorität bei Mehrfachrollen:** Hat ein Teilnehmer mehrere Rollen gleichzeitig (z. B. **Mod** und **VIP**), gilt immer die höchste Rolle in der Reihenfolge **Broadcaster → Mod → VIP → User** (ein Mod mit VIP-Status erhält also `heistChanceMod`).
 
 ---
 
