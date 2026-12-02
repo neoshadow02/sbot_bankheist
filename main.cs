@@ -15,7 +15,6 @@ using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using System.Windows.Shapes;
 using System.Windows.Threading;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -5231,7 +5230,7 @@ public class CPHInline
             styleRadioCard(bdChanDev, isDev);
         };
 
-        var ellLiveDot = (Ellipse)win.FindName("EllLiveDot");
+        var ellLiveDot = (System.Windows.Shapes.Ellipse)win.FindName("EllLiveDot");
         var txtLiveBadge = (TextBlock)win.FindName("TxtLiveBadge");
 
         Action refreshLiveStatus = delegate
