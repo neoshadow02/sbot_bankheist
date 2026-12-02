@@ -4353,7 +4353,28 @@ public class CPHInline
       <Setter Property=""Foreground"" Value=""#E0E0F0""/>
       <Setter Property=""FontSize"" Value=""13""/>
       <Setter Property=""Cursor"" Value=""Hand""/>
-      <Setter Property=""VerticalContentAlignment"" Value=""Center""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""CheckBox"">
+            <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
+              <Border x:Name=""box"" Width=""17"" Height=""17"" CornerRadius=""4"" Background=""#16161D"" BorderBrush=""#52526B"" BorderThickness=""1.5"" Margin=""0,0,9,0"" VerticalAlignment=""Center"">
+                <TextBlock x:Name=""chk"" Text=""✓"" Foreground=""#FFFFFF"" FontSize=""11"" FontWeight=""Bold"" HorizontalAlignment=""Center"" VerticalAlignment=""Center"" Visibility=""Collapsed""/>
+              </Border>
+              <ContentPresenter VerticalAlignment=""Center""/>
+            </StackPanel>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsChecked"" Value=""True"">
+                <Setter TargetName=""box"" Property=""Background"" Value=""#9146FF""/>
+                <Setter TargetName=""box"" Property=""BorderBrush"" Value=""#A970FF""/>
+                <Setter TargetName=""chk"" Property=""Visibility"" Value=""Visible""/>
+              </Trigger>
+              <Trigger Property=""IsMouseOver"" Value=""True"">
+                <Setter TargetName=""box"" Property=""BorderBrush"" Value=""#A970FF""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
     </Style>
 
     <Style x:Key=""DarkRadio"" TargetType=""RadioButton"">
@@ -4361,6 +4382,151 @@ public class CPHInline
       <Setter Property=""FontWeight"" Value=""SemiBold""/>
       <Setter Property=""FontSize"" Value=""13""/>
       <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""RadioButton"">
+            <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
+              <Border x:Name=""outer"" Width=""16"" Height=""16"" CornerRadius=""8"" Background=""#16161D"" BorderBrush=""#6A6A84"" BorderThickness=""2"" Margin=""0,0,9,0"" VerticalAlignment=""Center"">
+                <Ellipse x:Name=""dot"" Width=""7"" Height=""7"" Fill=""#A970FF"" Visibility=""Collapsed""/>
+              </Border>
+              <ContentPresenter VerticalAlignment=""Center""/>
+            </StackPanel>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsChecked"" Value=""True"">
+                <Setter TargetName=""outer"" Property=""BorderBrush"" Value=""#A970FF""/>
+                <Setter TargetName=""dot"" Property=""Visibility"" Value=""Visible""/>
+              </Trigger>
+              <Trigger Property=""IsMouseOver"" Value=""True"">
+                <Setter TargetName=""outer"" Property=""BorderBrush"" Value=""#A970FF""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType=""ComboBoxItem"">
+      <Setter Property=""Background"" Value=""#1C1C23""/>
+      <Setter Property=""Foreground"" Value=""#F0F0F8""/>
+      <Setter Property=""Padding"" Value=""10,6""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""ComboBoxItem"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" Padding=""{TemplateBinding Padding}"">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsHighlighted"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#3A285C""/>
+              </Trigger>
+              <Trigger Property=""IsSelected"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#4D3182""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""DarkComboBox"" TargetType=""ComboBox"">
+      <Setter Property=""Background"" Value=""#17171E""/>
+      <Setter Property=""Foreground"" Value=""#F0F0F8""/>
+      <Setter Property=""BorderBrush"" Value=""#3A3A4C""/>
+      <Setter Property=""BorderThickness"" Value=""1""/>
+      <Setter Property=""Padding"" Value=""10,5""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""ComboBox"">
+            <Grid>
+              <ToggleButton x:Name=""ToggleButton"" Focusable=""False"" IsChecked=""{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"" ClickMode=""Press"">
+                <ToggleButton.Template>
+                  <ControlTemplate TargetType=""ToggleButton"">
+                    <Border x:Name=""bd"" Background=""#17171E"" BorderBrush=""#3A3A4C"" BorderThickness=""1"" CornerRadius=""5"">
+                      <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""28""/></Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column=""1"" Text=""▾"" Foreground=""#A8A8C0"" HorizontalAlignment=""Center"" VerticalAlignment=""Center"" FontSize=""12""/>
+                      </Grid>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                      <Trigger Property=""IsMouseOver"" Value=""True"">
+                        <Setter TargetName=""bd"" Property=""BorderBrush"" Value=""#9146FF""/>
+                      </Trigger>
+                      <Trigger Property=""IsChecked"" Value=""True"">
+                        <Setter TargetName=""bd"" Property=""BorderBrush"" Value=""#9146FF""/>
+                      </Trigger>
+                    </ControlTemplate.Triggers>
+                  </ControlTemplate>
+                </ToggleButton.Template>
+              </ToggleButton>
+              <ContentPresenter IsHitTestVisible=""False"" Content=""{TemplateBinding SelectionBoxItem}"" ContentTemplate=""{TemplateBinding SelectionBoxItemTemplate}"" Margin=""10,0,28,0"" VerticalAlignment=""Center"" HorizontalAlignment=""Left""/>
+              <Popup IsOpen=""{TemplateBinding IsDropDownOpen}"" Placement=""Bottom"" AllowsTransparency=""True"" Focusable=""False"" PopupAnimation=""Slide"">
+                <Border MinWidth=""{TemplateBinding ActualWidth}"" MaxHeight=""240"" Background=""#1C1C23"" BorderBrush=""#52526B"" BorderThickness=""1"" CornerRadius=""6"" Margin=""0,2,0,0"" Padding=""2"">
+                  <ScrollViewer VerticalScrollBarVisibility=""Auto"">
+                    <ItemsPresenter/>
+                  </ScrollViewer>
+                </Border>
+              </Popup>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType=""ListBoxItem"">
+      <Setter Property=""Foreground"" Value=""#D4D4E4""/>
+      <Setter Property=""Padding"" Value=""8,5""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""ListBoxItem"">
+            <Border x:Name=""bd"" Background=""Transparent"" CornerRadius=""4"" Padding=""{TemplateBinding Padding}"" Margin=""0,1"">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsMouseOver"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#282836""/>
+              </Trigger>
+              <Trigger Property=""IsSelected"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#3A285C""/>
+                <Setter Property=""Foreground"" Value=""#FFFFFF""/>
+                <Setter Property=""FontWeight"" Value=""SemiBold""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType=""ScrollBar"">
+      <Setter Property=""Width"" Value=""8""/>
+      <Setter Property=""MinWidth"" Value=""8""/>
+      <Setter Property=""Background"" Value=""#15151C""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""ScrollBar"">
+            <Border Background=""#15151C"" CornerRadius=""4"" Margin=""2,0,0,0"">
+              <Track x:Name=""PART_Track"" IsDirectionReversed=""True"">
+                <Track.Thumb>
+                  <Thumb>
+                    <Thumb.Template>
+                      <ControlTemplate TargetType=""Thumb"">
+                        <Border x:Name=""thumbBd"" Background=""#3A3A4E"" CornerRadius=""4""/>
+                        <ControlTemplate.Triggers>
+                          <Trigger Property=""IsMouseOver"" Value=""True"">
+                            <Setter TargetName=""thumbBd"" Property=""Background"" Value=""#9146FF""/>
+                          </Trigger>
+                        </ControlTemplate.Triggers>
+                      </ControlTemplate>
+                    </Thumb.Template>
+                  </Thumb>
+                </Track.Thumb>
+              </Track>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
     </Style>
   </Window.Resources>
 
@@ -4494,17 +4660,17 @@ public class CPHInline
             <TextBlock Text=""🏦 PUNKTESYSTEM-ANBIETER"" Style=""{StaticResource CardTitleStyle}""/>
             <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
 
-            <Border Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,10"">
+            <Border x:Name=""BdPtsSb"" Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,10"">
               <StackPanel>
                 <RadioButton x:Name=""RbPtsSb"" GroupName=""PtsSys"" Content=""Streamer.bot (Lokal / User-Variable)"" Style=""{StaticResource DarkRadio}""/>
-                <TextBlock Text=""Speichert Punkte direkt in Streamer.bot Persistent User Variables – keine externe API nötig."" Style=""{StaticResource HintStyle}"" Margin=""22,4,0,0""/>
+                <TextBlock Text=""Speichert Punkte direkt in Streamer.bot Persistent User Variables – keine externe API nötig."" Style=""{StaticResource HintStyle}"" Margin=""25,4,0,0""/>
               </StackPanel>
             </Border>
 
-            <Border Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,16"">
+            <Border x:Name=""BdPtsSe"" Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,16"">
               <StackPanel>
                 <RadioButton x:Name=""RbPtsSe"" GroupName=""PtsSys"" Content=""StreamElements (Loyalty API)"" Style=""{StaticResource DarkRadio}""/>
-                <TextBlock Text=""Verbindet sich per Channel-ID &amp; JWT-Token mit dem StreamElements-Punktesystem."" Style=""{StaticResource HintStyle}"" Margin=""22,4,0,0""/>
+                <TextBlock Text=""Verbindet sich per Channel-ID &amp; JWT-Token mit dem StreamElements-Punktesystem."" Style=""{StaticResource HintStyle}"" Margin=""25,4,0,0""/>
               </StackPanel>
             </Border>
 
@@ -4565,7 +4731,7 @@ public class CPHInline
           <DockPanel>
             <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
               <TextBlock Text=""Sprache (heistLanguage):"" FontWeight=""SemiBold"" VerticalAlignment=""Center"" Margin=""0,0,12,0""/>
-              <ComboBox x:Name=""CmbLang"" Width=""200"" Height=""30"" VerticalContentAlignment=""Center""/>
+              <ComboBox x:Name=""CmbLang"" Style=""{StaticResource DarkComboBox}"" Width=""200"" Height=""32""/>
             </StackPanel>
             <StackPanel Orientation=""Horizontal"" HorizontalAlignment=""Right"">
               <Button x:Name=""BtnLoadTemplate"" Content=""📋 Vorlage übernehmen"" Style=""{StaticResource DarkButton}"" Margin=""0,0,8,0""/>
@@ -4635,17 +4801,17 @@ public class CPHInline
               <TextBlock Text=""📡 UPDATE-KANAL &amp; AUTOMATIK"" Style=""{StaticResource CardTitleStyle}""/>
               <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
 
-              <Border Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,10"">
+              <Border x:Name=""BdChanStable"" Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,10"">
                 <StackPanel>
                   <RadioButton x:Name=""RbChanStable"" GroupName=""UpdChan"" Content=""Stable — GitHub Releases (main)"" Style=""{StaticResource DarkRadio}""/>
-                  <TextBlock Text=""Empfohlen für Live-Betrieb. Lädt nur getestete Releases."" Style=""{StaticResource HintStyle}"" Margin=""22,4,0,0""/>
+                  <TextBlock Text=""Empfohlen für Live-Betrieb. Lädt nur getestete Releases."" Style=""{StaticResource HintStyle}"" Margin=""25,4,0,0""/>
                 </StackPanel>
               </Border>
 
-              <Border Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,16"">
+              <Border x:Name=""BdChanDev"" Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,16"">
                 <StackPanel>
                   <RadioButton x:Name=""RbChanDev"" GroupName=""UpdChan"" Content=""Dev — Test-Branch (dev)"" Style=""{StaticResource DarkRadio}""/>
-                  <TextBlock Text=""Für Testbots &amp; v3.0-Vorschau. Zieht direkt vom dev-Branch."" Style=""{StaticResource HintStyle}"" Margin=""22,4,0,0""/>
+                  <TextBlock Text=""Für Testbots &amp; v3.0-Vorschau. Zieht direkt vom dev-Branch."" Style=""{StaticResource HintStyle}"" Margin=""25,4,0,0""/>
                 </StackPanel>
               </Border>
 
@@ -4898,6 +5064,18 @@ public class CPHInline
                                   $"Max ({maxB}) → {maxWin} Auszahlung (+{maxWin - maxB} Gewinn)";
         };
 
+        var bdPtsSb = (Border)win.FindName("BdPtsSb");
+        var bdPtsSe = (Border)win.FindName("BdPtsSe");
+        var bdChanStable = (Border)win.FindName("BdChanStable");
+        var bdChanDev = (Border)win.FindName("BdChanDev");
+
+        Action<Border, bool> styleRadioCard = delegate(Border bd, bool selected)
+        {
+            if (bd == null) return;
+            bd.BorderBrush = selected ? brush(145, 70, 255) : brush(56, 56, 74);
+            bd.Background = selected ? brush(36, 30, 52) : brush(27, 27, 35);
+        };
+
         Action updateProviderState = delegate
         {
             bool isSe = rbPtsSe.IsChecked == true;
@@ -4907,6 +5085,15 @@ public class CPHInline
             pwdSeJwt.IsEnabled = isSe;
             txtSeJwtPlain.IsEnabled = isSe;
             btnToggleJwt.IsEnabled = isSe;
+            styleRadioCard(bdPtsSb, !isSe);
+            styleRadioCard(bdPtsSe, isSe);
+        };
+
+        Action updateChannelCards = delegate
+        {
+            bool isDev = rbChanDev.IsChecked == true;
+            styleRadioCard(bdChanStable, !isDev);
+            styleRadioCard(bdChanDev, isDev);
         };
 
         Action<BankheistSettings> bindToUi = delegate(BankheistSettings s)
@@ -4940,6 +5127,7 @@ public class CPHInline
             cmbLang.SelectedItem = NormalizeLanguage(s.Language);
             rbChanDev.IsChecked = s.UpdateChannel == "dev";
             rbChanStable.IsChecked = s.UpdateChannel != "dev";
+            updateChannelCards();
             chkAutoUpd.IsChecked = s.CheckForUpdates;
             chkNotifyChat.IsChecked = s.UpdateNotifyChat;
             txtUpdBannerVer.Text = $"v{ScriptVersion} ({s.UpdateChannel.ToUpperInvariant()})";
@@ -4962,9 +5150,11 @@ public class CPHInline
         txtMaxBet.TextChanged += delegate { updateCalcPreview(); };
         txtMult.TextChanged += delegate { updateCalcPreview(); };
 
-        // Tab 2 events
+        // Tab 2 & Tab 4 radio card events
         rbPtsSb.Checked += delegate { updateProviderState(); };
         rbPtsSe.Checked += delegate { updateProviderState(); };
+        rbChanStable.Checked += delegate { updateChannelCards(); };
+        rbChanDev.Checked += delegate { updateChannelCards(); };
         btnToggleJwt.Click += delegate
         {
             if (!jwtVisible)
