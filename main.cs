@@ -14,6 +14,8 @@ using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -63,6 +65,7 @@ public class CPHInline
     private const string DefaultCooldownTimerGuid = "f9aca711-29c1-4dda-bb56-db62f88a9064";
 
     private const string VarHeistActive = "heist_active";
+    private const string VarHeistExecuting = "heist_executing";
     private const string VarCooldownActive = "heist_cooldown_active";
     private const string VarParticipants = "heist_participants";
     private const string VarStartTimeIso = "heist_start_time_iso";
@@ -577,83 +580,91 @@ public class CPHInline
             return true;
         }
 
-        SafeSendMessage(msgProgress.Replace("%command%", usedCommand));
-
-        var survivors = new List<string>();
-        var caught = new List<string>();
-        long totalPayout = 0;
-        bool payoutError = false;
-
-        foreach (var participant in participants.Values)
+        CPH.SetGlobalVar(VarHeistExecuting, true, false);
+        try
         {
-            if (participant == null || participant.Bet <= 0)
-                continue;
+            SafeSendMessage(msgProgress.Replace("%command%", usedCommand));
 
-            int survivalChance = GetSurvivalChanceForRole(
-                participant.Role,
-                chanceBroadcaster,
-                chanceMod,
-                chanceVip,
-                chanceUser);
+            var survivors = new List<string>();
+            var caught = new List<string>();
+            long totalPayout = 0;
+            bool payoutError = false;
 
-            string safeUser = SanitizeUserName(participant.UserName);
-            int roll = NextRandomPercent();
-            if (roll <= survivalChance)
+            foreach (var participant in participants.Values)
             {
-                long winAmount = CalculatePayout(participant.Bet, winMultiplier);
-                DebugLog($"{SanitizeLogText(safeUser)} ({participant.Role}, {survivalChance}%) WON! Roll: {roll} | Bet: {participant.Bet} | Multiplier: {winMultiplier} | Payout: {winAmount}");
+                if (participant == null || participant.Bet <= 0)
+                    continue;
 
-                if (!AddUserPoints(participant.UserId, participant.UserName, pointsVariable, winAmount))
+                int survivalChance = GetSurvivalChanceForRole(
+                    participant.Role,
+                    chanceBroadcaster,
+                    chanceMod,
+                    chanceVip,
+                    chanceUser);
+
+                string safeUser = SanitizeUserName(participant.UserName);
+                int roll = NextRandomPercent();
+                if (roll <= survivalChance)
                 {
-                    CPH.LogError($"[Bankheist] Failed to add {winAmount} points to {SanitizeLogText(safeUser)}.");
-                    payoutError = true;
-                }
+                    long winAmount = CalculatePayout(participant.Bet, winMultiplier);
+                    DebugLog($"{SanitizeLogText(safeUser)} ({participant.Role}, {survivalChance}%) WON! Roll: {roll} | Bet: {participant.Bet} | Multiplier: {winMultiplier} | Payout: {winAmount}");
 
-                survivors.Add(safeUser);
-                totalPayout = SafeAdd(totalPayout, winAmount);
+                    if (!AddUserPoints(participant.UserId, participant.UserName, pointsVariable, winAmount))
+                    {
+                        CPH.LogError($"[Bankheist] Failed to add {winAmount} points to {SanitizeLogText(safeUser)}.");
+                        payoutError = true;
+                    }
+
+                    survivors.Add(safeUser);
+                    totalPayout = SafeAdd(totalPayout, winAmount);
+                }
+                else
+                {
+                    DebugLog($"{SanitizeLogText(safeUser)} ({participant.Role}, {survivalChance}%) lost (caught). Roll: {roll} | Bet: {participant.Bet}.");
+                    caught.Add(safeUser);
+                }
+            }
+
+            string survivorsText = survivors.Count > 0 ? string.Join(", ", survivors) : nobodySurvivors;
+            string caughtText = caught.Count > 0 ? string.Join(", ", caught) : nobodyCaught;
+
+            string selectedTemplate;
+            if (survivors.Count > 0 && caught.Count == 0)
+                selectedTemplate = msgSuccess;
+            else if (survivors.Count > 0 && caught.Count > 0)
+                selectedTemplate = msgPartial;
+            else
+                selectedTemplate = msgFailed;
+
+            string finalMsg = selectedTemplate
+                .Replace("%survivors%", survivorsText)
+                .Replace("%caught%", caughtText)
+                .Replace("%payout%", totalPayout.ToString(CultureInfo.InvariantCulture))
+                .Replace("%command%", usedCommand);
+
+            SafeSendMessage(finalMsg);
+            if (payoutError)
+                SafeSendMessage(msgPointsApiError.Replace("%command%", usedCommand));
+
+            ClearLobbyState();
+
+            if (cooldownSeconds > 0)
+            {
+                lock (StateLock)
+                {
+                    CPH.SetGlobalVar(VarCooldownActive, true, false);
+                    CPH.SetGlobalVar(VarLastRunIso, GetUtcNow().ToString("o", CultureInfo.InvariantCulture), true);
+                }
+                StartTimer(cooldownTimerId, DefaultCooldownTimerName, cooldownSeconds);
             }
             else
             {
-                DebugLog($"{SanitizeLogText(safeUser)} ({participant.Role}, {survivalChance}%) lost (caught). Roll: {roll} | Bet: {participant.Bet}.");
-                caught.Add(safeUser);
+                ResetCooldownInternal(false);
             }
         }
-
-        string survivorsText = survivors.Count > 0 ? string.Join(", ", survivors) : nobodySurvivors;
-        string caughtText = caught.Count > 0 ? string.Join(", ", caught) : nobodyCaught;
-
-        string selectedTemplate;
-        if (survivors.Count > 0 && caught.Count == 0)
-            selectedTemplate = msgSuccess;
-        else if (survivors.Count > 0 && caught.Count > 0)
-            selectedTemplate = msgPartial;
-        else
-            selectedTemplate = msgFailed;
-
-        string finalMsg = selectedTemplate
-            .Replace("%survivors%", survivorsText)
-            .Replace("%caught%", caughtText)
-            .Replace("%payout%", totalPayout.ToString(CultureInfo.InvariantCulture))
-            .Replace("%command%", usedCommand);
-
-        SafeSendMessage(finalMsg);
-        if (payoutError)
-            SafeSendMessage(msgPointsApiError.Replace("%command%", usedCommand));
-
-        ClearLobbyState();
-
-        if (cooldownSeconds > 0)
+        finally
         {
-            lock (StateLock)
-            {
-                CPH.SetGlobalVar(VarCooldownActive, true, false);
-                CPH.SetGlobalVar(VarLastRunIso, GetUtcNow().ToString("o", CultureInfo.InvariantCulture), true);
-            }
-            StartTimer(cooldownTimerId, DefaultCooldownTimerName, cooldownSeconds);
-        }
-        else
-        {
-            ResetCooldownInternal(false);
+            CPH.SetGlobalVar(VarHeistExecuting, false, false);
         }
 
         return true;
@@ -3994,10 +4005,46 @@ public class CPHInline
         }
     }
 
+    private bool HasLegacySettings()
+    {
+        string[] legacyKeys = new string[]
+        {
+            "heistPointsSystem", "heistPointsVariable", "heistDefaultPoints",
+            "heistMinBet", "heistMaxBet", "heistMinParticipants", "heistWinMultiplier",
+            "heistJoinTime", "heistCooldown",
+            "heistChanceBroadcaster", "heistChanceMod", "heistChanceVip", "heistChanceUser",
+            "heistStreamElementsChannelId", "heistStreamElementsJwt",
+            "heistPointsApiTimeoutMs", "heistWordPoints"
+        };
+
+        for (int i = 0; i < legacyKeys.Length; i++)
+        {
+            if (!string.IsNullOrEmpty(GetArgString(legacyKeys[i])) ||
+                !string.IsNullOrEmpty(GetGlobalStringRaw(legacyKeys[i])))
+            {
+                return true;
+            }
+        }
+
+        for (int i = 0; i < MessageKeys.Length; i++)
+        {
+            if (!string.IsNullOrEmpty(GetArgString(MessageKeys[i])) ||
+                !string.IsNullOrEmpty(GetGlobalStringRaw(MessageKeys[i])))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private string AbortLobbyAndRefundInternal()
     {
+        bool wasActive = CPH.GetGlobalVar<bool>(VarHeistActive, false);
         string pointsVariable = GetConfigString("heistPointsVariable", "points");
         string joinTimerId = GetConfigString("heistJoinTimerId", "").Trim();
+        string lang = GetStoredLanguageFast();
+        string pointsWord = Msg("heistWordPoints", lang);
         StopTimer(joinTimerId, DefaultJoinTimerName);
 
         Dictionary<string, HeistParticipant> participants;
@@ -4020,15 +4067,40 @@ public class CPHInline
         }
 
         ClearLobbyState();
-        return $"Lobby beendet. {refunded} Spieler erstattet ({totalRefunded} Punkte).";
+        CPH.SetGlobalVar(VarHeistExecuting, false, false);
+
+        if (wasActive || refunded > 0)
+        {
+            string chatAbortMsg = (lang == "en")
+                ? $"🛑 The ongoing bank heist was cancelled by the streamer! All bets ({totalRefunded} {pointsWord}) have been refunded."
+                : $"🛑 Der laufende Bankraub wurde vom Streamer abgebrochen! Alle Einsätze ({totalRefunded} {pointsWord}) wurden erstattet.";
+            SafeSendMessage(chatAbortMsg);
+            return $"Lobby abgebrochen & im Chat gemeldet. {refunded} Spieler erstattet ({totalRefunded} {pointsWord}).";
+        }
+
+        return "Keine aktive Lobby vorhanden.";
     }
 
-    private string GetLiveStatusSummary()
+    private void GetLiveStatusInfo(out string badgeText, out string stateCode, out string detailsText)
     {
+        bool isExecuting = CPH.GetGlobalVar<bool>(VarHeistExecuting, false);
         bool isLobbyActive = CPH.GetGlobalVar<bool>(VarHeistActive, false);
         int joinTimeSec = Math.Max(1, GetConfigInt("heistJoinTime", 120));
         int cooldownSec = Math.Max(0, GetConfigInt("heistCooldown", 600));
         string pointsWord = Msg("heistWordPoints", GetStoredLanguageFast());
+
+        if (isExecuting)
+        {
+            var participants = LoadParticipants();
+            long totalBet = 0;
+            foreach (var p in participants.Values)
+                if (p != null) totalBet = SafeAdd(totalBet, p.Bet);
+
+            badgeText = "RAUB DURCHFÜHRUNG";
+            stateCode = "executing";
+            detailsText = $"Die Crew ist gerade in der Bank!\nTeilnehmer: {participants.Count} Spieler  •  Gesamtpott: {totalBet} {pointsWord}";
+            return;
+        }
 
         if (isLobbyActive)
         {
@@ -4045,13 +4117,59 @@ public class CPHInline
                 remainingSec = Math.Max(0, joinTimeSec - elapsed);
             }
 
-            return $"Zustand: AKTIVE LOBBY (Restzeit: {remainingSec}s)\nTeilnehmer: {participants.Count} Spieler  •  Gesamtpott: {totalBet} {pointsWord}";
+            badgeText = "RAUB AKTIV";
+            stateCode = "active";
+            detailsText = $"Beitrittsphase läuft  •  Restzeit: {remainingSec}s\nTeilnehmer: {participants.Count} Spieler  •  Gesamtpott: {totalBet} {pointsWord}";
+            return;
         }
 
         if (TryGetRemainingCooldown(cooldownSec, out int remaining))
-            return $"Zustand: COOLDOWN AKTIV\nVerbleibende Sperrzeit: {remaining} Sekunden";
+        {
+            badgeText = "COOLDOWN";
+            stateCode = "cooldown";
+            detailsText = $"Die Bank ist aktuell gesperrt.\nVerbleibender Cooldown: {remaining} Sekunden";
+            return;
+        }
 
-        return $"Zustand: BEREIT (Keine aktive Lobby)\nTeilnehmer: 0 Spieler  •  Cooldown: Inaktiv";
+        badgeText = "BEREIT";
+        stateCode = "ready";
+        detailsText = "Keine aktive Lobby  •  Bereit für den nächsten Raubzug!\nTeilnehmer: 0 Spieler  •  Cooldown: Inaktiv";
+    }
+
+    private ImageSource CreateVaultWindowIcon()
+    {
+        try
+        {
+            var visual = new DrawingVisual();
+            using (DrawingContext dc = visual.RenderOpen())
+            {
+                // Vault body (dark slate with Twitch purple border)
+                var bodyBrush = new SolidColorBrush(Color.FromRgb(28, 28, 38));
+                var purplePen = new Pen(new SolidColorBrush(Color.FromRgb(145, 70, 255)), 2.2);
+                dc.DrawRoundedRectangle(bodyBrush, purplePen, new Rect(2, 2, 28, 28), 5, 5);
+
+                // Inner vault door frame
+                var innerPen = new Pen(new SolidColorBrush(Color.FromRgb(72, 72, 98)), 1.2);
+                dc.DrawRoundedRectangle(null, innerPen, new Rect(5.5, 5.5, 21, 21), 3, 3);
+
+                // Golden vault wheel & spokes
+                var goldBrush = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+                var goldPen = new Pen(goldBrush, 2.0);
+                dc.DrawEllipse(null, goldPen, new Point(16, 16), 6.2, 6.2);
+                dc.DrawLine(goldPen, new Point(16, 10.2), new Point(16, 21.8));
+                dc.DrawLine(goldPen, new Point(10.2, 16), new Point(21.8, 16));
+                dc.DrawEllipse(goldBrush, null, new Point(16, 16), 2.2, 2.2);
+            }
+
+            var bmp = new RenderTargetBitmap(32, 32, 96, 96, PixelFormats.Pbgra32);
+            bmp.Render(visual);
+            bmp.Freeze();
+            return bmp;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private void OpenDirectoryInExplorer(string dirPath)
@@ -4895,8 +5013,8 @@ public class CPHInline
               <DockPanel Margin=""0,0,0,8"">
                 <TextBlock Text=""📡 LIVE-STATUS &amp; NOTFALL-STEUERUNG"" Foreground=""#D7C2FF"" FontWeight=""Bold"" FontSize=""12.5"" VerticalAlignment=""Center""/>
                 <StackPanel DockPanel.Dock=""Right"" Orientation=""Horizontal"" HorizontalAlignment=""Right"" VerticalAlignment=""Center"">
-                  <Ellipse Width=""7"" Height=""7"" Fill=""#22C55E"" Margin=""0,0,5,0""/>
-                  <TextBlock Text=""LIVE (1s)"" Foreground=""#4ADE80"" FontSize=""11"" FontWeight=""Bold""/>
+                  <Ellipse x:Name=""EllLiveDot"" Width=""8"" Height=""8"" Fill=""#22C55E"" Margin=""0,0,6,0""/>
+                  <TextBlock x:Name=""TxtLiveBadge"" Text=""BEREIT"" Foreground=""#4ADE80"" FontSize=""11.5"" FontWeight=""Bold""/>
                 </StackPanel>
               </DockPanel>
               <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
@@ -4926,6 +5044,9 @@ public class CPHInline
         string workingJwt = GetStreamElementsJwt();
 
         win.Title = $"Bankheist Settings — v{ScriptVersion} ({working.UpdateChannel.ToUpperInvariant()})";
+        ImageSource vaultIcon = CreateVaultWindowIcon();
+        if (vaultIcon != null)
+            win.Icon = vaultIcon;
         win.SourceInitialized += delegate
         {
             TryEnableDarkTitleBar(new WindowInteropHelper(win).Handle);
@@ -5110,6 +5231,39 @@ public class CPHInline
             styleRadioCard(bdChanDev, isDev);
         };
 
+        var ellLiveDot = (Ellipse)win.FindName("EllLiveDot");
+        var txtLiveBadge = (TextBlock)win.FindName("TxtLiveBadge");
+
+        Action refreshLiveStatus = delegate
+        {
+            GetLiveStatusInfo(out string badgeText, out string stateCode, out string detailsText);
+            txtLiveBox.Text = detailsText;
+            if (txtLiveBadge != null) txtLiveBadge.Text = badgeText;
+            if (ellLiveDot != null && txtLiveBadge != null)
+            {
+                if (stateCode == "executing")
+                {
+                    ellLiveDot.Fill = brush(56, 189, 248);
+                    txtLiveBadge.Foreground = brush(125, 211, 252);
+                }
+                else if (stateCode == "active")
+                {
+                    ellLiveDot.Fill = brush(145, 70, 255);
+                    txtLiveBadge.Foreground = brush(196, 155, 255);
+                }
+                else if (stateCode == "cooldown")
+                {
+                    ellLiveDot.Fill = brush(245, 158, 11);
+                    txtLiveBadge.Foreground = brush(251, 191, 36);
+                }
+                else
+                {
+                    ellLiveDot.Fill = brush(34, 197, 94);
+                    txtLiveBadge.Foreground = brush(74, 222, 128);
+                }
+            }
+        };
+
         Action<BankheistSettings> bindToUi = delegate(BankheistSettings s)
         {
             txtMinBet.Text = s.MinBet.ToString(CultureInfo.InvariantCulture);
@@ -5149,7 +5303,7 @@ public class CPHInline
             txtJoinTimer.Text = s.JoinTimerId ?? "";
             txtCdTimer.Text = s.CooldownTimerId ?? "";
             chkDebug.IsChecked = s.DebugApiErrors;
-            txtLiveBox.Text = GetLiveStatusSummary();
+            refreshLiveStatus();
         };
 
         pwdSeJwt.Password = workingJwt;
@@ -5355,12 +5509,19 @@ public class CPHInline
         btnOpenPluginDir.Click += delegate { OpenDirectoryInExplorer(GetPluginRootDirectory()); };
         btnMigrate.Click += delegate
         {
+            if (!HasLegacySettings())
+            {
+                txtStatus.Text = "Keine alten v2.5.1-Einstellungen vorhanden.";
+                MessageBox.Show(win, "Es wurden keine alten v2.5.1-Einstellungen in Streamer.bot gefunden.\nDeine aktuelle settings.json wurde nicht verändert.", "Migration aus v2.5.1", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
             BankheistSettings mig = BuildSettingsFromLegacyState();
             SaveSettingsWithBackup(mig, true);
             working = mig.Clone();
             bindToUi(working);
             txtStatus.Text = "v2.5.1-Migration abgeschlossen.";
-            MessageBox.Show(win, "Vorhandene v2.5.1-Werte wurden in settings.json übernommen.", "Migration abgeschlossen", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show(win, "Vorhandene v2.5.1-Werte wurden erfolgreich in settings.json übernommen.", "Migration abgeschlossen", MessageBoxButton.OK, MessageBoxImage.Information);
         };
         var liveTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         liveTimer.Tick += delegate
@@ -5368,7 +5529,7 @@ public class CPHInline
             try
             {
                 if (tabPanels[4].Visibility == Visibility.Visible)
-                    txtLiveBox.Text = GetLiveStatusSummary();
+                    refreshLiveStatus();
             }
             catch { }
         };
@@ -5385,14 +5546,14 @@ public class CPHInline
         };
         btnResetCd.Click += delegate
         {
-            ResetCooldownInternal(false);
-            txtLiveBox.Text = GetLiveStatusSummary();
-            txtStatus.Text = "Cooldown zurückgesetzt.";
+            ResetCooldownInternal(true);
+            refreshLiveStatus();
+            txtStatus.Text = "Cooldown zurückgesetzt & im Chat gemeldet.";
         };
         btnAbortLobby.Click += delegate
         {
             string res = AbortLobbyAndRefundInternal();
-            txtLiveBox.Text = GetLiveStatusSummary();
+            refreshLiveStatus();
             txtStatus.Text = res;
             MessageBox.Show(win, res, "Lobby abgebrochen", MessageBoxButton.OK, MessageBoxImage.Information);
         };
