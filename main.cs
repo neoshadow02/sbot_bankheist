@@ -33,8 +33,13 @@ public class CPHInline
     private const string GitHubDevCommitUrl = "https://api.github.com/repos/" + GitHubRepoOwner + "/" + GitHubRepoName + "/commits/dev";
     private const string GitHubReleasesFallbackUrl = "https://github.com/" + GitHubRepoOwner + "/" + GitHubRepoName + "/releases/latest";
     private const string GitHubDevBranchUrl = "https://github.com/" + GitHubRepoOwner + "/" + GitHubRepoName + "/tree/dev";
+    private const string GitHubDevCommitsListUrl = "https://api.github.com/repos/" + GitHubRepoOwner + "/" + GitHubRepoName + "/commits?sha=dev&per_page=15";
+    private const string GitHubReleasesListUrl = "https://api.github.com/repos/" + GitHubRepoOwner + "/" + GitHubRepoName + "/releases?per_page=10";
+    private const string GitHubDevCommitsWebUrl = "https://github.com/" + GitHubRepoOwner + "/" + GitHubRepoName + "/commits/dev";
+    private const string GitHubReleasesWebUrl = "https://github.com/" + GitHubRepoOwner + "/" + GitHubRepoName + "/releases";
     private const string GitHubReleaseUrlPrefix = "https://github.com/" + GitHubRepoOwner + "/" + GitHubRepoName + "/";
     private const string GitHubRawFileUrlTemplate = "https://raw.githubusercontent.com/" + GitHubRepoOwner + "/" + GitHubRepoName + "/{0}/{1}";
+    private const int MaxChangelogJsonBytes = 512 * 1024;
 
     private const string PluginsRootFolderName = "plugins";
     private const string PluginUpdatesFolderName = "updates";
@@ -4243,6 +4248,129 @@ public class CPHInline
         }
     }
 
+    private class ChangelogEntry
+    {
+        public string Badge { get; set; }
+        public string RefCode { get; set; }
+        public string DateText { get; set; }
+        public string Title { get; set; }
+        public string Details { get; set; }
+        public string Url { get; set; }
+    }
+
+    private List<ChangelogEntry> FetchRepositoryChangelog(string mode, out string errorMsg)
+    {
+        errorMsg = "";
+        var items = new List<ChangelogEntry>();
+        bool isDev = string.Equals(mode, "dev", StringComparison.OrdinalIgnoreCase);
+        string apiUrl = isDev ? GitHubDevCommitsListUrl : GitHubReleasesListUrl;
+
+        try
+        {
+            string json = HttpGetBounded(apiUrl, "api.github.com", "application/vnd.github+json", UpdateCheckTimeoutMs, MaxChangelogJsonBytes);
+            JArray arr = JArray.Parse(json);
+
+            for (int i = 0; i < arr.Count; i++)
+            {
+                JObject obj = arr[i] as JObject;
+                if (obj == null)
+                    continue;
+
+                if (isDev)
+                {
+                    string sha = (obj["sha"] != null ? obj["sha"].ToString() : "").Trim();
+                    string shortSha = sha.Length >= 7 ? sha.Substring(0, 7) : sha;
+                    string htmlUrl = (obj["html_url"] != null ? obj["html_url"].ToString() : "").Trim();
+                    if (string.IsNullOrEmpty(htmlUrl))
+                        htmlUrl = GitHubDevCommitsWebUrl;
+
+                    JObject commitObj = obj["commit"] as JObject;
+                    string rawMsg = commitObj != null && commitObj["message"] != null ? commitObj["message"].ToString() : "";
+                    string dateRaw = "";
+                    if (commitObj != null)
+                    {
+                        JObject authorObj = commitObj["author"] as JObject;
+                        if (authorObj != null && authorObj["date"] != null)
+                            dateRaw = authorObj["date"].ToString();
+                    }
+
+                    string[] lines = rawMsg.Replace("\r\n", "\n").Split('\n');
+                    string title = lines.Length > 0 ? lines[0].Trim() : "(ohne Nachricht)";
+                    StringBuilder detailSb = new StringBuilder();
+                    for (int l = 1; l < lines.Length; l++)
+                    {
+                        string ln = lines[l].Trim();
+                        if (ln.Length == 0) continue;
+                        if (detailSb.Length > 0) detailSb.Append("\n");
+                        detailSb.Append(ln);
+                        if (detailSb.Length >= 280) break;
+                    }
+
+                    string badge = "COMMIT";
+                    string lowerTitle = title.ToLowerInvariant();
+                    if (lowerTitle.StartsWith("fix")) badge = "FIX";
+                    else if (lowerTitle.StartsWith("feat")) badge = "FEAT";
+                    else if (lowerTitle.StartsWith("refactor") || lowerTitle.StartsWith("perf")) badge = "IMPROVE";
+                    else if (lowerTitle.StartsWith("docs")) badge = "DOCS";
+                    else if (lowerTitle.StartsWith("chore")) badge = "CHORE";
+
+                    items.Add(new ChangelogEntry
+                    {
+                        Badge = badge,
+                        RefCode = shortSha,
+                        DateText = FormatIsoLocalShort(dateRaw),
+                        Title = title,
+                        Details = detailSb.ToString(),
+                        Url = htmlUrl
+                    });
+                }
+                else
+                {
+                    bool isDraft = obj["draft"] != null && obj["draft"].Value<bool>();
+                    if (isDraft) continue;
+
+                    string tag = (obj["tag_name"] != null ? obj["tag_name"].ToString() : "").Trim();
+                    string name = (obj["name"] != null ? obj["name"].ToString() : "").Trim();
+                    if (string.IsNullOrEmpty(name)) name = tag;
+                    string published = obj["published_at"] != null ? obj["published_at"].ToString() : "";
+                    string body = (obj["body"] != null ? obj["body"].ToString() : "").Replace("\r\n", "\n").Trim();
+                    if (body.Length > 420)
+                        body = body.Substring(0, 417).TrimEnd() + "...";
+                    string htmlUrl = (obj["html_url"] != null ? obj["html_url"].ToString() : "").Trim();
+                    if (string.IsNullOrEmpty(htmlUrl))
+                        htmlUrl = GitHubReleasesWebUrl;
+
+                    items.Add(new ChangelogEntry
+                    {
+                        Badge = "RELEASE",
+                        RefCode = tag,
+                        DateText = FormatIsoLocalShort(published),
+                        Title = name,
+                        Details = body,
+                        Url = htmlUrl
+                    });
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            errorMsg = SanitizeLogText(ex.Message);
+            CPH.LogWarn($"[Bankheist] Changelog fetch failed ({mode}): {errorMsg}");
+        }
+
+        return items;
+    }
+
+    private string FormatIsoLocalShort(string isoUtc)
+    {
+        if (string.IsNullOrEmpty(isoUtc))
+            return "";
+        DateTime parsed;
+        if (DateTime.TryParse(isoUtc, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out parsed))
+            return parsed.ToLocalTime().ToString("dd.MM.yyyy HH:mm", CultureInfo.InvariantCulture);
+        return isoUtc;
+    }
+
     private string BuildSettingsXaml()
     {
         return @"<Window xmlns=""http://schemas.microsoft.com/winfx/2006/xaml/presentation""
@@ -4684,6 +4812,7 @@ public class CPHInline
         <Button x:Name=""NavBtn2"" Content=""3. Sprache &amp; Texte"" Style=""{StaticResource NavButton}""/>
         <Button x:Name=""NavBtn3"" Content=""4. Update &amp; Kanal"" Style=""{StaticResource NavButton}""/>
         <Button x:Name=""NavBtn4"" Content=""5. System &amp; Status"" Style=""{StaticResource NavButton}""/>
+        <Button x:Name=""NavBtn5"" Content=""6. Changelog"" Style=""{StaticResource NavButton}""/>
       </StackPanel>
     </Border>
 
@@ -5036,6 +5165,28 @@ public class CPHInline
           </DockPanel>
         </Border>
       </Grid>
+
+      <!-- TAB 6: CHANGELOG -->
+      <Grid x:Name=""TabPanel5"" Visibility=""Collapsed"">
+        <Border Style=""{StaticResource CardStyle}"">
+          <DockPanel LastChildFill=""True"">
+            <DockPanel DockPanel.Dock=""Top"" Margin=""0,0,0,8"">
+              <TextBlock Text=""📜 LETZTE FIXES &amp; ÄNDERUNGEN (GITHUB)"" Foreground=""#D7C2FF"" FontWeight=""Bold"" FontSize=""12.5"" VerticalAlignment=""Center""/>
+              <StackPanel DockPanel.Dock=""Right"" Orientation=""Horizontal"" HorizontalAlignment=""Right"">
+                <Button x:Name=""BtnLogDev"" Content=""🧪 Dev-Commits"" Style=""{StaticResource DarkButton}"" Padding=""10,5"" Margin=""0,0,6,0""/>
+                <Button x:Name=""BtnLogStable"" Content=""📦 Releases"" Style=""{StaticResource DarkButton}"" Padding=""10,5"" Margin=""0,0,10,0""/>
+                <Button x:Name=""BtnLogRefresh"" Content=""🔄 Aktualisieren"" Style=""{StaticResource DarkButton}"" Padding=""10,5"" Margin=""0,0,6,0""/>
+                <Button x:Name=""BtnLogOpenGitHub"" Content=""🌐 Auf GitHub öffnen"" Style=""{StaticResource DarkButton}"" Padding=""10,5""/>
+              </StackPanel>
+            </DockPanel>
+            <Border DockPanel.Dock=""Top"" Height=""1"" Background=""#30303E"" Margin=""0,0,0,10""/>
+            <TextBlock x:Name=""TxtChangelogMeta"" DockPanel.Dock=""Top"" Text=""Klicke auf „Aktualisieren“ oder wechsle die Ansicht, um die letzten Fixes aus GitHub zu laden."" Style=""{StaticResource HintStyle}"" Margin=""0,0,0,10""/>
+            <ScrollViewer VerticalScrollBarVisibility=""Auto"" HorizontalScrollBarVisibility=""Disabled"">
+              <StackPanel x:Name=""PnlChangelogList"" Margin=""0,0,4,0""/>
+            </ScrollViewer>
+          </DockPanel>
+        </Border>
+      </Grid>
     </Grid>
   </DockPanel>
 </Window>";
@@ -5074,7 +5225,8 @@ public class CPHInline
             (Button)win.FindName("NavBtn1"),
             (Button)win.FindName("NavBtn2"),
             (Button)win.FindName("NavBtn3"),
-            (Button)win.FindName("NavBtn4")
+            (Button)win.FindName("NavBtn4"),
+            (Button)win.FindName("NavBtn5")
         };
         var tabPanels = new UIElement[]
         {
@@ -5082,8 +5234,11 @@ public class CPHInline
             (UIElement)win.FindName("TabPanel1"),
             (UIElement)win.FindName("TabPanel2"),
             (UIElement)win.FindName("TabPanel3"),
-            (UIElement)win.FindName("TabPanel4")
+            (UIElement)win.FindName("TabPanel4"),
+            (UIElement)win.FindName("TabPanel5")
         };
+
+        Action onChangelogTabSelected = null;
 
         Action<int> selectTab = delegate(int idx)
         {
@@ -5096,6 +5251,8 @@ public class CPHInline
                 navBtns[i].BorderBrush = active ? brush(145, 70, 255) : Brushes.Transparent;
                 navBtns[i].FontWeight = active ? FontWeights.Bold : FontWeights.Medium;
             }
+            if (idx == 5 && onChangelogTabSelected != null)
+                onChangelogTabSelected();
         };
         for (int i = 0; i < navBtns.Length; i++)
         {
@@ -5560,6 +5717,275 @@ public class CPHInline
             refreshLiveStatus();
             txtStatus.Text = res;
             MessageBox.Show(win, res, "Lobby abgebrochen", MessageBoxButton.OK, MessageBoxImage.Information);
+        };
+
+        // Tab 6: Changelog controls & async GitHub loader
+        var btnLogDev = (Button)win.FindName("BtnLogDev");
+        var btnLogStable = (Button)win.FindName("BtnLogStable");
+        var btnLogRefresh = (Button)win.FindName("BtnLogRefresh");
+        var btnLogOpenGitHub = (Button)win.FindName("BtnLogOpenGitHub");
+        var txtChangelogMeta = (TextBlock)win.FindName("TxtChangelogMeta");
+        var pnlChangelogList = (StackPanel)win.FindName("PnlChangelogList");
+
+        bool isWindowClosed = false;
+        win.Closed += delegate { isWindowClosed = true; };
+
+        string currentLogMode = string.Equals(working.UpdateChannel, "stable", StringComparison.OrdinalIgnoreCase) ? "stable" : "dev";
+        var changelogCache = new Dictionary<string, List<ChangelogEntry>>(StringComparer.OrdinalIgnoreCase);
+        bool changelogLoading = false;
+
+        Action<string> styleLogModeButtons = delegate(string mode)
+        {
+            bool isDevMode = string.Equals(mode, "dev", StringComparison.OrdinalIgnoreCase);
+            btnLogDev.Background = isDevMode ? brush(46, 34, 72) : brush(42, 42, 56);
+            btnLogDev.BorderBrush = isDevMode ? brush(145, 70, 255) : brush(66, 66, 86);
+            btnLogDev.Foreground = isDevMode ? brush(215, 194, 255) : brush(236, 236, 245);
+
+            btnLogStable.Background = !isDevMode ? brush(20, 50, 34) : brush(42, 42, 56);
+            btnLogStable.BorderBrush = !isDevMode ? brush(34, 197, 94) : brush(66, 66, 86);
+            btnLogStable.Foreground = !isDevMode ? brush(74, 222, 128) : brush(236, 236, 245);
+        };
+
+        Action<string, List<ChangelogEntry>, string> renderChangelogEntries = delegate(string mode, List<ChangelogEntry> entries, string err)
+        {
+            pnlChangelogList.Children.Clear();
+            bool isDevMode = string.Equals(mode, "dev", StringComparison.OrdinalIgnoreCase);
+            string sourceLabel = isDevMode
+                ? (GitHubRepoOwner + "/" + GitHubRepoName + " (Branch: dev)")
+                : (GitHubRepoOwner + "/" + GitHubRepoName + " (Releases)");
+
+            if (!string.IsNullOrEmpty(err))
+            {
+                txtChangelogMeta.Text = "Quelle: " + sourceLabel + "  •  Fehler beim Laden";
+                var errCard = new Border
+                {
+                    Background = brush(54, 25, 31),
+                    BorderBrush = brush(142, 42, 54),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(12, 10, 12, 10),
+                    Child = new TextBlock
+                    {
+                        Text = "Changelog konnte nicht von GitHub geladen werden: " + err + "\nNutze „Auf GitHub öffnen“, um den Verlauf direkt im Browser anzusehen.",
+                        Foreground = brush(255, 180, 180),
+                        TextWrapping = TextWrapping.Wrap,
+                        FontSize = 12.5
+                    }
+                };
+                pnlChangelogList.Children.Add(errCard);
+                return;
+            }
+
+            if (entries == null || entries.Count == 0)
+            {
+                txtChangelogMeta.Text = "Quelle: " + sourceLabel + "  •  Keine Einträge gefunden";
+                var emptyTxt = new TextBlock
+                {
+                    Text = "Keine Einträge in diesem Kanal gefunden.",
+                    Foreground = brush(154, 154, 176),
+                    Margin = new Thickness(4, 8, 4, 8)
+                };
+                pnlChangelogList.Children.Add(emptyTxt);
+                return;
+            }
+
+            txtChangelogMeta.Text = "Quelle: " + sourceLabel + "  •  " + entries.Count + " Einträge  •  Stand: " + DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                ChangelogEntry entry = entries[i];
+                string entryUrl = entry.Url;
+
+                SolidColorBrush bBg = brush(42, 42, 56);
+                SolidColorBrush bBd = brush(78, 78, 102);
+                SolidColorBrush bFg = brush(200, 200, 218);
+
+                if (entry.Badge == "FIX")
+                {
+                    bBg = brush(20, 50, 34);
+                    bBd = brush(34, 197, 94);
+                    bFg = brush(74, 222, 128);
+                }
+                else if (entry.Badge == "FEAT")
+                {
+                    bBg = brush(46, 34, 72);
+                    bBd = brush(145, 70, 255);
+                    bFg = brush(196, 155, 255);
+                }
+                else if (entry.Badge == "RELEASE")
+                {
+                    bBg = brush(58, 43, 18);
+                    bBd = brush(180, 116, 9);
+                    bFg = brush(251, 191, 36);
+                }
+                else if (entry.Badge == "IMPROVE")
+                {
+                    bBg = brush(18, 46, 56);
+                    bBd = brush(56, 189, 248);
+                    bFg = brush(125, 211, 252);
+                }
+
+                var headerDock = new DockPanel { LastChildFill = true };
+
+                var openBtn = new Button
+                {
+                    Content = "↗ GitHub",
+                    Background = brush(34, 34, 46),
+                    Foreground = brush(185, 185, 210),
+                    BorderBrush = brush(62, 62, 84),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(8, 2, 8, 2),
+                    FontSize = 11,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                DockPanel.SetDock(openBtn, Dock.Right);
+                openBtn.Click += delegate
+                {
+                    try { Process.Start(new ProcessStartInfo(entryUrl) { UseShellExecute = true }); }
+                    catch { }
+                };
+                headerDock.Children.Add(openBtn);
+
+                var leftMeta = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                var badgeBorder = new Border
+                {
+                    Background = bBg,
+                    BorderBrush = bBd,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(4),
+                    Padding = new Thickness(6, 1, 6, 1),
+                    Margin = new Thickness(0, 0, 8, 0),
+                    Child = new TextBlock
+                    {
+                        Text = entry.Badge,
+                        Foreground = bFg,
+                        FontSize = 10.5,
+                        FontWeight = FontWeights.Bold
+                    }
+                };
+                leftMeta.Children.Add(badgeBorder);
+
+                if (!string.IsNullOrEmpty(entry.RefCode))
+                {
+                    leftMeta.Children.Add(new TextBlock
+                    {
+                        Text = entry.RefCode,
+                        Foreground = brush(169, 112, 255),
+                        FontFamily = new FontFamily("Consolas"),
+                        FontSize = 11.5,
+                        FontWeight = FontWeights.Bold,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(0, 0, 10, 0)
+                    });
+                }
+
+                if (!string.IsNullOrEmpty(entry.DateText))
+                {
+                    leftMeta.Children.Add(new TextBlock
+                    {
+                        Text = entry.DateText,
+                        Foreground = brush(140, 140, 165),
+                        FontSize = 11,
+                        VerticalAlignment = VerticalAlignment.Center
+                    });
+                }
+                headerDock.Children.Add(leftMeta);
+
+                var cardStack = new StackPanel();
+                cardStack.Children.Add(headerDock);
+                cardStack.Children.Add(new TextBlock
+                {
+                    Text = entry.Title,
+                    Foreground = brush(240, 240, 248),
+                    FontSize = 13,
+                    FontWeight = FontWeights.SemiBold,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 6, 0, 0)
+                });
+
+                if (!string.IsNullOrEmpty(entry.Details))
+                {
+                    cardStack.Children.Add(new TextBlock
+                    {
+                        Text = entry.Details,
+                        Foreground = brush(165, 165, 188),
+                        FontSize = 11.8,
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(0, 4, 0, 0)
+                    });
+                }
+
+                var itemCard = new Border
+                {
+                    Background = brush(23, 23, 30),
+                    BorderBrush = brush(52, 52, 68),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(12, 9, 12, 9),
+                    Margin = new Thickness(0, 0, 0, 8),
+                    Child = cardStack
+                };
+                pnlChangelogList.Children.Add(itemCard);
+            }
+        };
+
+        Action<string, bool> loadChangelog = delegate(string mode, bool forceReload)
+        {
+            currentLogMode = string.Equals(mode, "stable", StringComparison.OrdinalIgnoreCase) ? "stable" : "dev";
+            styleLogModeButtons(currentLogMode);
+
+            if (!forceReload && changelogCache.TryGetValue(currentLogMode, out List<ChangelogEntry> cached))
+            {
+                renderChangelogEntries(currentLogMode, cached, "");
+                return;
+            }
+
+            if (changelogLoading)
+                return;
+
+            changelogLoading = true;
+            btnLogRefresh.IsEnabled = false;
+            txtChangelogMeta.Text = "Lade Änderungen von GitHub (" + currentLogMode + ")...";
+            pnlChangelogList.Children.Clear();
+            pnlChangelogList.Children.Add(new TextBlock
+            {
+                Text = "⏳ Lade aktuelle Fixes & Commits aus " + GitHubRepoOwner + "/" + GitHubRepoName + "...",
+                Foreground = brush(154, 154, 176),
+                Margin = new Thickness(4, 10, 4, 10)
+            });
+
+            string reqMode = currentLogMode;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string fetchErr;
+                List<ChangelogEntry> fetched = FetchRepositoryChangelog(reqMode, out fetchErr);
+                if (isWindowClosed) return;
+                try
+                {
+                    win.Dispatcher.Invoke(new Action(delegate
+                    {
+                        changelogLoading = false;
+                        btnLogRefresh.IsEnabled = true;
+                        if (string.IsNullOrEmpty(fetchErr))
+                            changelogCache[reqMode] = fetched;
+                        if (string.Equals(currentLogMode, reqMode, StringComparison.OrdinalIgnoreCase))
+                            renderChangelogEntries(reqMode, fetched, fetchErr);
+                    }));
+                }
+                catch { }
+            });
+        };
+
+        styleLogModeButtons(currentLogMode);
+        onChangelogTabSelected = delegate { loadChangelog(currentLogMode, false); };
+        btnLogDev.Click += delegate { loadChangelog("dev", false); };
+        btnLogStable.Click += delegate { loadChangelog("stable", false); };
+        btnLogRefresh.Click += delegate { loadChangelog(currentLogMode, true); };
+        btnLogOpenGitHub.Click += delegate
+        {
+            string url = string.Equals(currentLogMode, "dev", StringComparison.OrdinalIgnoreCase) ? GitHubDevCommitsWebUrl : GitHubReleasesWebUrl;
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+            catch { }
         };
 
         // Footer events
