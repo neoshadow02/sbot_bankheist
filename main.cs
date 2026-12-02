@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
@@ -10,7 +9,12 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
-using System.Windows.Forms;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Threading;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -87,7 +91,7 @@ public class CPHInline
     private static BankheistSettings CachedSettings;
     private static DateTime CachedSettingsWriteUtc = DateTime.MinValue;
     private static string CachedSettingsPath = "";
-    private static Form ActiveSettingsForm;
+    private static Window ActiveSettingsWindow;
 
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(200);
 
@@ -793,22 +797,23 @@ public class CPHInline
 
             lock (UiLock)
             {
-                if (ActiveSettingsForm != null && !ActiveSettingsForm.IsDisposed)
+                if (ActiveSettingsWindow != null)
                 {
                     try
                     {
-                        ActiveSettingsForm.Invoke((MethodInvoker)delegate
+                        ActiveSettingsWindow.Dispatcher.Invoke((Action)delegate
                         {
-                            if (ActiveSettingsForm.WindowState == FormWindowState.Minimized)
-                                ActiveSettingsForm.WindowState = FormWindowState.Normal;
-                            ActiveSettingsForm.BringToFront();
-                            ActiveSettingsForm.Activate();
+                            if (ActiveSettingsWindow.WindowState == WindowState.Minimized)
+                                ActiveSettingsWindow.WindowState = WindowState.Normal;
+                            ActiveSettingsWindow.Activate();
+                            ActiveSettingsWindow.Topmost = true;
+                            ActiveSettingsWindow.Topmost = false;
                         });
                         return true;
                     }
                     catch
                     {
-                        ActiveSettingsForm = null;
+                        ActiveSettingsWindow = null;
                     }
                 }
             }
@@ -1085,7 +1090,7 @@ public class CPHInline
                 CPH.SetGlobalVar(VarUpdateAvailable, updateAvailable ? "true" : "false", true);
 
                 result.Success = true;
-                result.RemoteVersion = "dev-" + shortSha;
+                result.RemoteVersion = ScriptVersion + " (" + shortSha + ")";
                 result.TagOrRef = "dev";
                 result.FolderName = "dev-" + shortSha;
                 result.RemoteSha = shortSha;
@@ -1093,7 +1098,7 @@ public class CPHInline
                 result.IsDowngrade = false;
                 result.ReleaseUrl = htmlUrl;
                 result.Message = updateAvailable
-                    ? $"Dev-Update verfügbar: dev-{shortSha}"
+                    ? $"Dev-Update verfügbar: v{ScriptVersion} ({shortSha})"
                     : $"Dev-Branch aktuell (Commit {shortSha})";
                 return result;
             }
@@ -4081,579 +4086,945 @@ public class CPHInline
     {
         try
         {
-            Application.EnableVisualStyles();
-            try { Application.SetCompatibleTextRenderingDefault(false); } catch { }
-
-            Form form = BuildSettingsForm();
+            Window win = BuildSettingsWindow();
             lock (UiLock)
             {
-                ActiveSettingsForm = form;
+                ActiveSettingsWindow = win;
             }
 
-            form.FormClosed += delegate
+            win.Closed += delegate
             {
                 lock (UiLock)
                 {
-                    if (ActiveSettingsForm == form)
-                        ActiveSettingsForm = null;
+                    if (ActiveSettingsWindow == win)
+                        ActiveSettingsWindow = null;
                 }
+                Dispatcher.CurrentDispatcher.InvokeShutdown();
             };
 
-            Application.Run(form);
+            win.Show();
+            Dispatcher.Run();
         }
         catch (Exception ex)
         {
-            CPH.LogError($"[Bankheist] Settings GUI crashed: {SanitizeLogText(ex.Message)}");
+            CPH.LogError($"[Bankheist] WPF Settings GUI error: {SanitizeLogText(ex.Message)}");
         }
     }
 
-    private Form BuildSettingsForm()
+    private string BuildSettingsXaml()
     {
-        // Unified Streamer.bot Dark Mode Palette
-        Color bgWindow = Color.FromArgb(28, 28, 35);
-        Color bgBar = Color.FromArgb(22, 22, 28);
-        Color bgNav = Color.FromArgb(25, 25, 32);
-        Color bgCard = Color.FromArgb(35, 35, 45);
-        Color bgInput = Color.FromArgb(23, 23, 30);
-        Color borderSubtle = Color.FromArgb(50, 50, 66);
-        Color borderCol = Color.FromArgb(62, 62, 82);
-        Color accentPurple = Color.FromArgb(145, 70, 255);
-        Color accentPurpleBg = Color.FromArgb(46, 34, 72);
-        Color accentAmber = Color.FromArgb(245, 158, 11);
-        Color accentAmberBg = Color.FromArgb(64, 48, 22);
-        Color accentRed = Color.FromArgb(239, 68, 68);
-        Color textPrimary = Color.FromArgb(240, 240, 248);
-        Color textMuted = Color.FromArgb(154, 154, 176);
+        return @"<Window xmlns=""http://schemas.microsoft.com/winfx/2006/xaml/presentation""
+        xmlns:x=""http://schemas.microsoft.com/winfx/2006/xaml""
+        Title=""Bankheist Settings""
+        Width=""1040"" Height=""680"" MinWidth=""980"" MinHeight=""640""
+        WindowStartupLocation=""CenterScreen""
+        Background=""#1C1C23"" Foreground=""#F0F0F8"" FontFamily=""Segoe UI"" FontSize=""13"">
+  <Window.Resources>
+    <SolidColorBrush x:Key=""BgWindow"" Color=""#1C1C23""/>
+    <SolidColorBrush x:Key=""BgBar"" Color=""#16161C""/>
+    <SolidColorBrush x:Key=""BgNav"" Color=""#191920""/>
+    <SolidColorBrush x:Key=""BgCard"" Color=""#23232D""/>
+    <SolidColorBrush x:Key=""BgInput"" Color=""#17171E""/>
+    <SolidColorBrush x:Key=""BorderSubtle"" Color=""#323242""/>
+    <SolidColorBrush x:Key=""BorderInput"" Color=""#3A3A4C""/>
+    <SolidColorBrush x:Key=""AccentPurple"" Color=""#9146FF""/>
+    <SolidColorBrush x:Key=""AccentPurpleHover"" Color=""#A970FF""/>
+    <SolidColorBrush x:Key=""TextPrimary"" Color=""#F0F0F8""/>
+    <SolidColorBrush x:Key=""TextMuted"" Color=""#9A9AB0""/>
 
-        Font fontBase = new Font("Segoe UI", 9.5f, FontStyle.Regular);
-        Font fontBold = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-        Font fontTitle = new Font("Segoe UI", 11f, FontStyle.Bold);
-        Font fontSmall = new Font("Segoe UI", 8.5f, FontStyle.Regular);
-        Font fontBadge = new Font("Segoe UI", 8f, FontStyle.Bold);
+    <Style x:Key=""CardStyle"" TargetType=""Border"">
+      <Setter Property=""Background"" Value=""{StaticResource BgCard}""/>
+      <Setter Property=""BorderBrush"" Value=""{StaticResource BorderSubtle}""/>
+      <Setter Property=""BorderThickness"" Value=""1""/>
+      <Setter Property=""CornerRadius"" Value=""8""/>
+      <Setter Property=""Padding"" Value=""16,14""/>
+    </Style>
 
+    <Style x:Key=""CardTitleStyle"" TargetType=""TextBlock"">
+      <Setter Property=""Foreground"" Value=""#D7C2FF""/>
+      <Setter Property=""FontWeight"" Value=""Bold""/>
+      <Setter Property=""FontSize"" Value=""12.5""/>
+      <Setter Property=""Margin"" Value=""0,0,0,8""/>
+    </Style>
+
+    <Style x:Key=""HintStyle"" TargetType=""TextBlock"">
+      <Setter Property=""Foreground"" Value=""{StaticResource TextMuted}""/>
+      <Setter Property=""FontSize"" Value=""11""/>
+      <Setter Property=""TextWrapping"" Value=""Wrap""/>
+    </Style>
+
+    <Style x:Key=""DarkTextBox"" TargetType=""TextBox"">
+      <Setter Property=""Background"" Value=""{StaticResource BgInput}""/>
+      <Setter Property=""Foreground"" Value=""{StaticResource TextPrimary}""/>
+      <Setter Property=""CaretBrush"" Value=""#A970FF""/>
+      <Setter Property=""BorderBrush"" Value=""{StaticResource BorderInput}""/>
+      <Setter Property=""BorderThickness"" Value=""1""/>
+      <Setter Property=""Padding"" Value=""8,5""/>
+      <Setter Property=""VerticalContentAlignment"" Value=""Center""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""TextBox"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""{TemplateBinding BorderThickness}"" CornerRadius=""5"">
+              <ScrollViewer x:Name=""PART_ContentHost"" Margin=""0""/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsFocused"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""BorderBrush"" Value=""#9146FF""/>
+              </Trigger>
+              <Trigger Property=""IsEnabled"" Value=""False"">
+                <Setter TargetName=""bd"" Property=""Opacity"" Value=""0.45""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""DarkPasswordBox"" TargetType=""PasswordBox"">
+      <Setter Property=""Background"" Value=""{StaticResource BgInput}""/>
+      <Setter Property=""Foreground"" Value=""{StaticResource TextPrimary}""/>
+      <Setter Property=""CaretBrush"" Value=""#A970FF""/>
+      <Setter Property=""BorderBrush"" Value=""{StaticResource BorderInput}""/>
+      <Setter Property=""BorderThickness"" Value=""1""/>
+      <Setter Property=""Padding"" Value=""8,5""/>
+      <Setter Property=""VerticalContentAlignment"" Value=""Center""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""PasswordBox"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""{TemplateBinding BorderThickness}"" CornerRadius=""5"">
+              <ScrollViewer x:Name=""PART_ContentHost"" Margin=""0""/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsFocused"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""BorderBrush"" Value=""#9146FF""/>
+              </Trigger>
+              <Trigger Property=""IsEnabled"" Value=""False"">
+                <Setter TargetName=""bd"" Property=""Opacity"" Value=""0.45""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""DarkButton"" TargetType=""Button"">
+      <Setter Property=""Background"" Value=""#272733""/>
+      <Setter Property=""Foreground"" Value=""#E8E8F4""/>
+      <Setter Property=""BorderBrush"" Value=""#3C3C4E""/>
+      <Setter Property=""BorderThickness"" Value=""1""/>
+      <Setter Property=""Padding"" Value=""14,7""/>
+      <Setter Property=""FontWeight"" Value=""SemiBold""/>
+      <Setter Property=""FontSize"" Value=""12.5""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""Button"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""{TemplateBinding BorderThickness}"" CornerRadius=""6"" Padding=""{TemplateBinding Padding}"">
+              <ContentPresenter HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsMouseOver"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#333344""/>
+              </Trigger>
+              <Trigger Property=""IsPressed"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Opacity"" Value=""0.85""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""PrimaryButton"" TargetType=""Button"" BasedOn=""{StaticResource DarkButton}"">
+      <Setter Property=""Background"" Value=""#9146FF""/>
+      <Setter Property=""BorderBrush"" Value=""#A970FF""/>
+      <Setter Property=""Foreground"" Value=""#FFFFFF""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""Button"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""1"" CornerRadius=""6"" Padding=""{TemplateBinding Padding}"">
+              <ContentPresenter HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsMouseOver"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#A970FF""/>
+              </Trigger>
+              <Trigger Property=""IsPressed"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#772CE8""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""AmberButton"" TargetType=""Button"" BasedOn=""{StaticResource DarkButton}"">
+      <Setter Property=""Background"" Value=""#2E2414""/>
+      <Setter Property=""BorderBrush"" Value=""#F59E0B""/>
+      <Setter Property=""Foreground"" Value=""#FCD34D""/>
+    </Style>
+
+    <Style x:Key=""DangerButton"" TargetType=""Button"" BasedOn=""{StaticResource DarkButton}"">
+      <Setter Property=""Background"" Value=""#331A1D""/>
+      <Setter Property=""BorderBrush"" Value=""#EF4444""/>
+      <Setter Property=""Foreground"" Value=""#FCA5A5""/>
+    </Style>
+
+    <Style x:Key=""NavButton"" TargetType=""Button"">
+      <Setter Property=""Background"" Value=""Transparent""/>
+      <Setter Property=""Foreground"" Value=""#9A9AB0""/>
+      <Setter Property=""BorderThickness"" Value=""0,0,0,2""/>
+      <Setter Property=""BorderBrush"" Value=""Transparent""/>
+      <Setter Property=""Padding"" Value=""16,10""/>
+      <Setter Property=""FontSize"" Value=""13""/>
+      <Setter Property=""FontWeight"" Value=""Medium""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""Button"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""{TemplateBinding BorderThickness}"" Padding=""{TemplateBinding Padding}"">
+              <ContentPresenter HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsMouseOver"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#22222C""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""PurpleSlider"" TargetType=""Slider"">
+      <Setter Property=""Minimum"" Value=""0""/>
+      <Setter Property=""Maximum"" Value=""100""/>
+      <Setter Property=""IsSnapToTickEnabled"" Value=""True""/>
+      <Setter Property=""TickFrequency"" Value=""1""/>
+      <Setter Property=""Height"" Value=""22""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""Slider"">
+            <Grid VerticalAlignment=""Center"">
+              <Border Height=""8"" CornerRadius=""4"" Background=""#15151C"" BorderBrush=""#2E2E3D"" BorderThickness=""1""/>
+              <Track x:Name=""PART_Track"">
+                <Track.DecreaseRepeatButton>
+                  <RepeatButton Command=""Slider.DecreaseLarge"" Focusable=""False"">
+                    <RepeatButton.Template>
+                      <ControlTemplate TargetType=""RepeatButton"">
+                        <Border Height=""8"" CornerRadius=""4,0,0,4"">
+                          <Border.Background>
+                            <LinearGradientBrush StartPoint=""0,0"" EndPoint=""1,0"">
+                              <GradientStop Color=""#772CE8"" Offset=""0""/>
+                              <GradientStop Color=""#A970FF"" Offset=""1""/>
+                            </LinearGradientBrush>
+                          </Border.Background>
+                        </Border>
+                      </ControlTemplate>
+                    </RepeatButton.Template>
+                  </RepeatButton>
+                </Track.DecreaseRepeatButton>
+                <Track.IncreaseRepeatButton>
+                  <RepeatButton Command=""Slider.IncreaseLarge"" Focusable=""False"">
+                    <RepeatButton.Template>
+                      <ControlTemplate TargetType=""RepeatButton"">
+                        <Border Height=""8"" Background=""Transparent""/>
+                      </ControlTemplate>
+                    </RepeatButton.Template>
+                  </RepeatButton>
+                </Track.IncreaseRepeatButton>
+                <Track.Thumb>
+                  <Thumb Width=""16"" Height=""16"">
+                    <Thumb.Template>
+                      <ControlTemplate TargetType=""Thumb"">
+                        <Ellipse Fill=""#A970FF"" Stroke=""#FFFFFF"" StrokeThickness=""1.5""/>
+                      </ControlTemplate>
+                    </Thumb.Template>
+                  </Thumb>
+                </Track.Thumb>
+              </Track>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""DarkCheckBox"" TargetType=""CheckBox"">
+      <Setter Property=""Foreground"" Value=""#E0E0F0""/>
+      <Setter Property=""FontSize"" Value=""13""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""VerticalContentAlignment"" Value=""Center""/>
+    </Style>
+
+    <Style x:Key=""DarkRadio"" TargetType=""RadioButton"">
+      <Setter Property=""Foreground"" Value=""#F0F0F8""/>
+      <Setter Property=""FontWeight"" Value=""SemiBold""/>
+      <Setter Property=""FontSize"" Value=""13""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+    </Style>
+  </Window.Resources>
+
+  <DockPanel LastChildFill=""True"">
+    <!-- HEADER -->
+    <Border DockPanel.Dock=""Top"" Background=""{StaticResource BgBar}"" BorderBrush=""{StaticResource BorderSubtle}"" BorderThickness=""0,0,0,1"" Padding=""18,10"">
+      <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
+        <TextBlock Text=""💰 Bankheist Settings"" FontSize=""15"" FontWeight=""Bold"" Foreground=""#F5F5FF"" VerticalAlignment=""Center""/>
+        <Border Background=""#2E2248"" BorderBrush=""#6B3FA0"" BorderThickness=""1"" CornerRadius=""10"" Padding=""9,2"" Margin=""12,0,0,0"" VerticalAlignment=""Center"">
+          <TextBlock x:Name=""TxtVerBadge"" Text=""v3.0.0-dev"" Foreground=""#C49BFF"" FontSize=""11"" FontWeight=""Bold""/>
+        </Border>
+        <Border x:Name=""BdChanBadge"" Background=""#3A2B12"" BorderBrush=""#B47409"" BorderThickness=""1"" CornerRadius=""10"" Padding=""9,2"" Margin=""8,0,0,0"" VerticalAlignment=""Center"">
+          <TextBlock x:Name=""TxtChanBadge"" Text=""CHANNEL: DEV"" Foreground=""#FBBF24"" FontSize=""11"" FontWeight=""Bold""/>
+        </Border>
+      </StackPanel>
+    </Border>
+
+    <!-- NAV TABS -->
+    <Border DockPanel.Dock=""Top"" Background=""{StaticResource BgNav}"" BorderBrush=""{StaticResource BorderSubtle}"" BorderThickness=""0,0,0,1"" Padding=""12,0"">
+      <StackPanel Orientation=""Horizontal"">
+        <Button x:Name=""NavBtn0"" Content=""1. Gameplay &amp; Rollen"" Style=""{StaticResource NavButton}""/>
+        <Button x:Name=""NavBtn1"" Content=""2. Punktesystem"" Style=""{StaticResource NavButton}""/>
+        <Button x:Name=""NavBtn2"" Content=""3. Sprache &amp; Texte"" Style=""{StaticResource NavButton}""/>
+        <Button x:Name=""NavBtn3"" Content=""4. Update &amp; Kanal"" Style=""{StaticResource NavButton}""/>
+        <Button x:Name=""NavBtn4"" Content=""5. System &amp; Status"" Style=""{StaticResource NavButton}""/>
+      </StackPanel>
+    </Border>
+
+    <!-- FOOTER -->
+    <Border DockPanel.Dock=""Bottom"" Background=""{StaticResource BgBar}"" BorderBrush=""{StaticResource BorderSubtle}"" BorderThickness=""0,1,0,0"" Padding=""18,10"">
+      <Grid>
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width=""*""/>
+          <ColumnDefinition Width=""Auto""/>
+        </Grid.ColumnDefinitions>
+        <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
+          <Ellipse Width=""8"" Height=""8"" Fill=""#22C55E"" Margin=""0,0,8,0""/>
+          <TextBlock x:Name=""TxtStatus"" Text=""settings.json geladen"" Foreground=""{StaticResource TextMuted}"" FontSize=""12"" VerticalAlignment=""Center""/>
+        </StackPanel>
+        <StackPanel Grid.Column=""1"" Orientation=""Horizontal"">
+          <Button x:Name=""BtnDefaults"" Content=""Standardwerte"" Style=""{StaticResource DarkButton}"" Margin=""0,0,8,0""/>
+          <Button x:Name=""BtnCancel"" Content=""Abbrechen"" Style=""{StaticResource DarkButton}"" Margin=""0,0,8,0""/>
+          <Button x:Name=""BtnSave"" Content=""💾 Speichern"" Style=""{StaticResource PrimaryButton}"" MinWidth=""125""/>
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <!-- CONTENT AREA -->
+    <Grid Margin=""18,16"">
+      <!-- TAB 1: GAMEPLAY & ROLLEN -->
+      <Grid x:Name=""TabPanel0"" Visibility=""Visible"">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width=""*""/>
+          <ColumnDefinition Width=""16""/>
+          <ColumnDefinition Width=""*""/>
+        </Grid.ColumnDefinitions>
+
+        <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"">
+          <StackPanel>
+            <TextBlock Text=""🎯 EINSÄTZE &amp; ZEITEN"" Style=""{StaticResource CardTitleStyle}""/>
+            <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Min. Einsatz (heistMinBet)""/><TextBlock Text=""Mindesteinsatz pro Spieler"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtMinBet"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+
+            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Max. Einsatz (heistMaxBet)""/><TextBlock Text=""Höchsteinsatz (auch für !heist all)"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtMaxBet"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+
+            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Min. Teilnehmer (heistMinParticipants)""/><TextBlock Text=""Darunter Abbruch + Rückerstattung"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtMinPart"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+
+            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Gewinn-Multiplikator (heistWinMultiplier)""/><TextBlock Text=""Gesamtauszahlung = Einsatz × Faktor"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtMult"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+
+            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Beitrittszeit in Sek. (heistJoinTime)""/><TextBlock Text=""Dauer der Lobby-Phase"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtJoinTime"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+
+            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Cooldown in Sek. (heistCooldown)""/><TextBlock Text=""Sperrzeit nach einem Raubzug (0 = aus)"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtCooldown"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+          </StackPanel>
+        </Border>
+
+        <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
+          <DockPanel LastChildFill=""False"">
+            <StackPanel DockPanel.Dock=""Top"">
+              <TextBlock Text=""🛡️ ÜBERLEBENSCHANCEN NACH ROLLE (0 – 100 %)"" Style=""{StaticResource CardTitleStyle}""/>
+              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,14""/>
+
+              <DockPanel Margin=""0,0,0,4""><TextBlock Text=""👑 Broadcaster (heistChanceBroadcaster)""/><TextBlock x:Name=""LblChanceBc"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
+              <Slider x:Name=""SldChanceBc"" Style=""{StaticResource PurpleSlider}"" Margin=""0,0,0,14""/>
+
+              <DockPanel Margin=""0,0,0,4""><TextBlock Text=""⚔️ Moderator (heistChanceMod)""/><TextBlock x:Name=""LblChanceMod"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
+              <Slider x:Name=""SldChanceMod"" Style=""{StaticResource PurpleSlider}"" Margin=""0,0,0,14""/>
+
+              <DockPanel Margin=""0,0,0,4""><TextBlock Text=""💎 VIP (heistChanceVip)""/><TextBlock x:Name=""LblChanceVip"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
+              <Slider x:Name=""SldChanceVip"" Style=""{StaticResource PurpleSlider}"" Margin=""0,0,0,14""/>
+
+              <DockPanel Margin=""0,0,0,4""><TextBlock Text=""👤 Zuschauer (heistChanceUser)""/><TextBlock x:Name=""LblChanceUser"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
+              <Slider x:Name=""SldChanceUser"" Style=""{StaticResource PurpleSlider}""/>
+            </StackPanel>
+
+            <Border DockPanel.Dock=""Bottom"" Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"">
+              <TextBlock x:Name=""TxtCalcPreview"" Foreground=""#C4C4DC"" FontSize=""12"" TextWrapping=""Wrap"" LineHeight=""19""/>
+            </Border>
+          </DockPanel>
+        </Border>
+      </Grid>
+
+      <!-- TAB 2: PUNKTESYSTEM -->
+      <Grid x:Name=""TabPanel1"" Visibility=""Collapsed"">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width=""*""/>
+          <ColumnDefinition Width=""16""/>
+          <ColumnDefinition Width=""*""/>
+        </Grid.ColumnDefinitions>
+
+        <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"">
+          <StackPanel>
+            <TextBlock Text=""🏦 PUNKTESYSTEM-ANBIETER"" Style=""{StaticResource CardTitleStyle}""/>
+            <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+            <Border Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,10"">
+              <StackPanel>
+                <RadioButton x:Name=""RbPtsSb"" GroupName=""PtsSys"" Content=""Streamer.bot (Lokal / User-Variable)"" Style=""{StaticResource DarkRadio}""/>
+                <TextBlock Text=""Speichert Punkte direkt in Streamer.bot Persistent User Variables – keine externe API nötig."" Style=""{StaticResource HintStyle}"" Margin=""22,4,0,0""/>
+              </StackPanel>
+            </Border>
+
+            <Border Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,16"">
+              <StackPanel>
+                <RadioButton x:Name=""RbPtsSe"" GroupName=""PtsSys"" Content=""StreamElements (Loyalty API)"" Style=""{StaticResource DarkRadio}""/>
+                <TextBlock Text=""Verbindet sich per Channel-ID &amp; JWT-Token mit dem StreamElements-Punktesystem."" Style=""{StaticResource HintStyle}"" Margin=""22,4,0,0""/>
+              </StackPanel>
+            </Border>
+
+            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""180""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Währungsname (heistWordPoints)""/><TextBlock Text=""Leer = Sprach-Standard (Punkte / Points)"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtWordPoints"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}""/>
+            </Grid>
+
+            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""API-Timeout in ms""/><TextBlock Text=""Zeitlimit für StreamElements-Anfragen"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtApiTimeout"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+          </StackPanel>
+        </Border>
+
+        <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
+          <DockPanel LastChildFill=""False"">
+            <StackPanel DockPanel.Dock=""Top"">
+              <TextBlock Text=""⚙️ ANBIETER-KONFIGURATION"" Style=""{StaticResource CardTitleStyle}""/>
+              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+              <TextBlock Text=""Streamer.bot Optionen"" Foreground=""#A970FF"" FontWeight=""SemiBold"" FontSize=""12"" Margin=""0,0,0,8""/>
+              <Grid Margin=""0,0,0,10""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""190""/></Grid.ColumnDefinitions>
+                <TextBlock Text=""User-Variable (heistPointsVariable)"" VerticalAlignment=""Center""/>
+                <TextBox x:Name=""TxtPtsVar"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}""/>
+              </Grid>
+              <Grid Margin=""0,0,0,14""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+                <TextBlock Text=""Startpunkte neue User"" VerticalAlignment=""Center""/>
+                <TextBox x:Name=""TxtDefPts"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+              </Grid>
+
+              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+              <TextBlock Text=""StreamElements Optionen"" Foreground=""#A970FF"" FontWeight=""SemiBold"" FontSize=""12"" Margin=""0,0,0,8""/>
+              <Grid Margin=""0,0,0,10""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""210""/></Grid.ColumnDefinitions>
+                <TextBlock Text=""Channel ID"" VerticalAlignment=""Center""/>
+                <TextBox x:Name=""TxtSeChan"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}""/>
+              </Grid>
+              <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""170""/><ColumnDefinition Width=""40""/></Grid.ColumnDefinitions>
+                <StackPanel><TextBlock Text=""JWT-Token""/><TextBlock Text=""Separat in data\streamelements_jwt.txt"" Style=""{StaticResource HintStyle}""/></StackPanel>
+                <PasswordBox x:Name=""PwdSeJwt"" Grid.Column=""1"" Style=""{StaticResource DarkPasswordBox}""/>
+                <TextBox x:Name=""TxtSeJwtPlain"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" Visibility=""Collapsed""/>
+                <Button x:Name=""BtnToggleJwt"" Grid.Column=""2"" Content=""👁"" Style=""{StaticResource DarkButton}"" Padding=""0"" Margin=""6,0,0,0""/>
+              </Grid>
+
+              <Border Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""10,8"">
+                <TextBlock Text=""🔒 Der JWT-Token wird niemals in settings.json gespeichert, sondern lokal in data\streamelements_jwt.txt."" Style=""{StaticResource HintStyle}""/>
+              </Border>
+            </StackPanel>
+
+            <Button x:Name=""BtnTestPts"" DockPanel.Dock=""Bottom"" Content=""🔌 Punktesystem testen"" Style=""{StaticResource DarkButton}""/>
+          </DockPanel>
+        </Border>
+      </Grid>
+
+      <!-- TAB 3: SPRACHE & TEXTE -->
+      <DockPanel x:Name=""TabPanel2"" Visibility=""Collapsed"">
+        <Border DockPanel.Dock=""Top"" Style=""{StaticResource CardStyle}"" Padding=""14,10"" Margin=""0,0,0,14"">
+          <DockPanel>
+            <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
+              <TextBlock Text=""Sprache (heistLanguage):"" FontWeight=""SemiBold"" VerticalAlignment=""Center"" Margin=""0,0,12,0""/>
+              <ComboBox x:Name=""CmbLang"" Width=""200"" Height=""30"" VerticalContentAlignment=""Center""/>
+            </StackPanel>
+            <StackPanel Orientation=""Horizontal"" HorizontalAlignment=""Right"">
+              <Button x:Name=""BtnLoadTemplate"" Content=""📋 Vorlage übernehmen"" Style=""{StaticResource DarkButton}"" Margin=""0,0,8,0""/>
+              <Button x:Name=""BtnResetTexts"" Content=""↺ Custom-Texte leeren"" Style=""{StaticResource DarkButton}""/>
+            </StackPanel>
+          </DockPanel>
+        </Border>
+
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width=""290""/>
+            <ColumnDefinition Width=""14""/>
+            <ColumnDefinition Width=""*""/>
+          </Grid.ColumnDefinitions>
+
+          <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"">
+            <DockPanel>
+              <TextBlock DockPanel.Dock=""Top"" Text=""📂 NACHRICHTEN-KEYS (30 TEXTE)"" Style=""{StaticResource CardTitleStyle}""/>
+              <ListBox x:Name=""ListMsgs"" Background=""#17171E"" Foreground=""#E8E8F4"" BorderBrush=""#3A3A4C"" BorderThickness=""1"" Padding=""4""/>
+            </DockPanel>
+          </Border>
+
+          <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
+            <DockPanel LastChildFill=""False"">
+              <TextBlock x:Name=""LblEditKey"" DockPanel.Dock=""Top"" Text=""✏️ EDITOR"" Style=""{StaticResource CardTitleStyle}""/>
+              <TextBox x:Name=""TxtMsgEditor"" DockPanel.Dock=""Top"" Style=""{StaticResource DarkTextBox}"" Height=""110"" TextWrapping=""Wrap"" AcceptsReturn=""True"" VerticalContentAlignment=""Top"" VerticalScrollBarVisibility=""Auto"" Margin=""0,0,0,10""/>
+              <TextBlock DockPanel.Dock=""Top"" Text=""Klickbare Platzhalter (fügt an Cursor-Position ein):"" Style=""{StaticResource HintStyle}"" Margin=""0,0,0,6""/>
+              <WrapPanel x:Name=""WrapChips"" DockPanel.Dock=""Top"" Margin=""0,0,0,10""/>
+              <Border DockPanel.Dock=""Bottom"" Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"">
+                <TextBlock x:Name=""TxtMsgPreview"" Foreground=""#C4C4DC"" FontSize=""12.5"" TextWrapping=""Wrap"" LineHeight=""19""/>
+              </Border>
+            </DockPanel>
+          </Border>
+        </Grid>
+      </DockPanel>
+
+      <!-- TAB 4: UPDATE & KANAL -->
+      <DockPanel x:Name=""TabPanel3"" Visibility=""Collapsed"">
+        <Border DockPanel.Dock=""Top"" CornerRadius=""8"" BorderBrush=""#3E3654"" BorderThickness=""1"" Padding=""16,12"" Margin=""0,0,0,14"">
+          <Border.Background>
+            <LinearGradientBrush StartPoint=""0,0"" EndPoint=""1,0"">
+              <GradientStop Color=""#2A213C"" Offset=""0""/>
+              <GradientStop Color=""#2E261B"" Offset=""1""/>
+            </LinearGradientBrush>
+          </Border.Background>
+          <Grid>
+            <StackPanel>
+              <TextBlock Text=""Installierte Version &amp; Aktiver Kanal"" Foreground=""#A8A8C0"" FontSize=""11.5""/>
+              <TextBlock x:Name=""TxtUpdBannerVer"" Text=""v3.0.0-dev"" FontSize=""17"" FontWeight=""Bold"" Margin=""0,2,0,0""/>
+            </StackPanel>
+            <StackPanel HorizontalAlignment=""Right"" VerticalAlignment=""Center"">
+              <TextBlock Text=""GitHub Status (neoshadow02/sbot_bankheist)"" Foreground=""#A8A8C0"" FontSize=""11.5"" HorizontalAlignment=""Right""/>
+              <TextBlock x:Name=""TxtUpdBannerStatus"" Text=""Noch nicht geprüft"" Foreground=""#FBBF24"" FontSize=""13"" FontWeight=""SemiBold"" HorizontalAlignment=""Right"" Margin=""0,2,0,0""/>
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width=""*""/>
+            <ColumnDefinition Width=""16""/>
+            <ColumnDefinition Width=""*""/>
+          </Grid.ColumnDefinitions>
+
+          <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"">
+            <StackPanel>
+              <TextBlock Text=""📡 UPDATE-KANAL &amp; AUTOMATIK"" Style=""{StaticResource CardTitleStyle}""/>
+              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+              <Border Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,10"">
+                <StackPanel>
+                  <RadioButton x:Name=""RbChanStable"" GroupName=""UpdChan"" Content=""Stable — GitHub Releases (main)"" Style=""{StaticResource DarkRadio}""/>
+                  <TextBlock Text=""Empfohlen für Live-Betrieb. Lädt nur getestete Releases."" Style=""{StaticResource HintStyle}"" Margin=""22,4,0,0""/>
+                </StackPanel>
+              </Border>
+
+              <Border Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,16"">
+                <StackPanel>
+                  <RadioButton x:Name=""RbChanDev"" GroupName=""UpdChan"" Content=""Dev — Test-Branch (dev)"" Style=""{StaticResource DarkRadio}""/>
+                  <TextBlock Text=""Für Testbots &amp; v3.0-Vorschau. Zieht direkt vom dev-Branch."" Style=""{StaticResource HintStyle}"" Margin=""22,4,0,0""/>
+                </StackPanel>
+              </Border>
+
+              <CheckBox x:Name=""ChkAutoUpd"" Content=""Automatisch beim Start &amp; alle 24h prüfen"" Style=""{StaticResource DarkCheckBox}"" Margin=""0,0,0,10""/>
+              <CheckBox x:Name=""ChkNotifyChat"" Content=""Update-Hinweis im Twitch-Chat anzeigen"" Style=""{StaticResource DarkCheckBox}""/>
+            </StackPanel>
+          </Border>
+
+          <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
+            <DockPanel LastChildFill=""False"">
+              <StackPanel DockPanel.Dock=""Top"">
+                <TextBlock Text=""📦 AKTIONEN &amp; ROLLBACK"" Style=""{StaticResource CardTitleStyle}""/>
+                <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+                <Button x:Name=""BtnCheckNow"" Content=""🔍 Jetzt auf Updates prüfen"" Style=""{StaticResource DarkButton}"" Margin=""0,0,0,9""/>
+                <Button x:Name=""BtnDlUpdate"" Content=""⬇️ Update herunterladen (update.sb → Zwischenablage)"" Style=""{StaticResource PrimaryButton}"" Margin=""0,0,0,9""/>
+                <Button x:Name=""BtnDlFull"" Content=""📥 Voll-Setup laden (import.sb → Zwischenablage)"" Style=""{StaticResource DarkButton}"" Margin=""0,0,0,14""/>
+
+                <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,14""/>
+                <Button x:Name=""BtnRollback"" Content=""↩️ Auf Stable zurückwechseln (Rollback auf Release)"" Style=""{StaticResource AmberButton}"" Margin=""0,0,0,6""/>
+                <TextBlock Text=""Lädt das neueste Stable-Release (z. B. v2.5.1 update.sb) herunter &amp; kopiert es in die Zwischenablage. Alte v2.5.1-Actions bleiben erhalten!"" Style=""{StaticResource HintStyle}"" TextAlignment=""Center""/>
+              </StackPanel>
+
+              <DockPanel DockPanel.Dock=""Bottom"">
+                <TextBlock Text=""Ablage: plugins\sbot_bankheist\updates\"" Style=""{StaticResource HintStyle}"" VerticalAlignment=""Center""/>
+                <Button x:Name=""BtnOpenUpdDir"" DockPanel.Dock=""Right"" Content=""📁 Ordner öffnen"" Style=""{StaticResource DarkButton}"" Padding=""10,5"" HorizontalAlignment=""Right""/>
+              </DockPanel>
+            </DockPanel>
+          </Border>
+        </Grid>
+      </DockPanel>
+
+      <!-- TAB 5: SYSTEM & STATUS -->
+      <Grid x:Name=""TabPanel4"" Visibility=""Collapsed"">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width=""*""/>
+          <ColumnDefinition Width=""16""/>
+          <ColumnDefinition Width=""*""/>
+        </Grid.ColumnDefinitions>
+
+        <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"">
+          <DockPanel LastChildFill=""False"">
+            <StackPanel DockPanel.Dock=""Top"">
+              <TextBlock Text=""⏱️ TIMER, DIAGNOSE &amp; ABLAGE"" Style=""{StaticResource CardTitleStyle}""/>
+              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+              <TextBlock Text=""Join-Timer GUID (heistJoinTimerId)"" Margin=""0,0,0,4""/>
+              <TextBox x:Name=""TxtJoinTimer"" Style=""{StaticResource DarkTextBox}"" FontFamily=""Consolas"" FontSize=""12"" Margin=""0,0,0,12""/>
+
+              <TextBlock Text=""Cooldown-Timer GUID (heistCooldownTimerId)"" Margin=""0,0,0,4""/>
+              <TextBox x:Name=""TxtCdTimer"" Style=""{StaticResource DarkTextBox}"" FontFamily=""Consolas"" FontSize=""12"" Margin=""0,0,0,14""/>
+
+              <CheckBox x:Name=""ChkDebug"" Content=""Erweitertes Debug-Logging aktivieren (heistDebugApiErrors)"" Style=""{StaticResource DarkCheckBox}"" Margin=""0,0,0,16""/>
+
+              <Border Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"">
+                <TextBlock Text=""💾 Einstellungen &amp; Backups:&#10;settings.json: plugins\sbot_bankheist\data\settings.json&#10;Auto-Backups: plugins\sbot_bankheist\data\backups\ (letzte 10)"" Style=""{StaticResource HintStyle}"" LineHeight=""18""/>
+              </Border>
+            </StackPanel>
+
+            <Grid DockPanel.Dock=""Bottom"">
+              <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""10""/><ColumnDefinition Width=""*""/></Grid.ColumnDefinitions>
+              <Button x:Name=""BtnOpenPluginDir"" Grid.Column=""0"" Content=""📁 Plugin-Ordner öffnen"" Style=""{StaticResource DarkButton}""/>
+              <Button x:Name=""BtnMigrate"" Grid.Column=""2"" Content=""📋 Migration aus v2.5.1"" Style=""{StaticResource DarkButton}""/>
+            </Grid>
+          </DockPanel>
+        </Border>
+
+        <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
+          <DockPanel LastChildFill=""False"">
+            <StackPanel DockPanel.Dock=""Top"">
+              <TextBlock Text=""📡 LIVE-STATUS &amp; NOTFALL-STEUERUNG"" Style=""{StaticResource CardTitleStyle}""/>
+              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+              <Border Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"" Margin=""0,0,0,12"">
+                <TextBlock x:Name=""TxtLiveBox"" Foreground=""#E8E8F4"" FontSize=""12.5"" TextWrapping=""Wrap"" LineHeight=""20""/>
+              </Border>
+
+              <Button x:Name=""BtnRefreshLive"" Content=""🔄 Live-Status aktualisieren"" Style=""{StaticResource DarkButton}"" Margin=""0,0,0,9""/>
+              <Button x:Name=""BtnRunSetup"" Content=""⚙️ Setup / Timer-Intervalle synchronisieren"" Style=""{StaticResource DarkButton}"" Margin=""0,0,0,9""/>
+              <Button x:Name=""BtnResetCd"" Content=""⏱️ Cooldown sofort zurücksetzen"" Style=""{StaticResource AmberButton}"" Margin=""0,0,0,9""/>
+              <Button x:Name=""BtnAbortLobby"" Content=""🛑 Laufende Lobby abbrechen &amp; Einsätze erstatten"" Style=""{StaticResource DangerButton}""/>
+            </StackPanel>
+
+            <TextBlock DockPanel.Dock=""Bottom"" Text=""Hinweis: Änderungen werden nach Klick auf „Speichern“ sofort von allen laufenden Actions übernommen."" Style=""{StaticResource HintStyle}""/>
+          </DockPanel>
+        </Border>
+      </Grid>
+    </Grid>
+  </DockPanel>
+</Window>";
+    }
+
+    private Window BuildSettingsWindow()
+    {
+        Window win = (Window)XamlReader.Parse(BuildSettingsXaml());
         BankheistSettings working = GetLoadedSettings().Clone();
         string workingJwt = GetStreamElementsJwt();
 
-        var form = new Form
+        win.Title = $"Bankheist Settings — v{ScriptVersion} ({working.UpdateChannel.ToUpperInvariant()})";
+        win.SourceInitialized += delegate
         {
-            Text = $"Bankheist Settings — v{ScriptVersion} ({working.UpdateChannel.ToUpperInvariant()})",
-            Size = new Size(980, 680),
-            MinimumSize = new Size(960, 650),
-            StartPosition = FormStartPosition.CenterScreen,
-            BackColor = bgWindow,
-            ForeColor = textPrimary,
-            Font = fontBase
-        };
-        form.HandleCreated += delegate { TryEnableDarkTitleBar(form.Handle); };
-
-        // Helper factories
-        Func<string, Panel> createCard = delegate(string title)
-        {
-            var card = new Panel
-            {
-                BackColor = bgCard,
-                Padding = new Padding(14),
-                BorderStyle = BorderStyle.None
-            };
-            card.Paint += delegate(object sender, PaintEventArgs e)
-            {
-                using (var pen = new Pen(borderSubtle, 1))
-                {
-                    e.Graphics.DrawRectangle(pen, 0, 0, card.Width - 1, card.Height - 1);
-                    e.Graphics.DrawLine(pen, 14, 34, card.Width - 15, 34);
-                }
-            };
-            var lbl = new Label
-            {
-                Text = title,
-                UseMnemonic = false,
-                ForeColor = Color.FromArgb(215, 194, 255),
-                Font = fontBold,
-                AutoSize = true,
-                Location = new Point(14, 10)
-            };
-            card.Controls.Add(lbl);
-            return card;
+            TryEnableDarkTitleBar(new WindowInteropHelper(win).Handle);
         };
 
-        Func<string, Color, Button> createBtn = delegate(string text, Color back)
+        // Helper for brush creation
+        Func<byte, byte, byte, SolidColorBrush> brush = delegate(byte r, byte g, byte b)
         {
-            var btn = new Button
-            {
-                Text = text,
-                UseMnemonic = false,
-                BackColor = back,
-                ForeColor = Color.White,
-                FlatStyle = FlatStyle.Flat,
-                Font = fontBold,
-                Height = 32,
-                Cursor = Cursors.Hand
-            };
-            btn.FlatAppearance.BorderColor = borderCol;
-            btn.FlatAppearance.BorderSize = 1;
-            return btn;
+            return new SolidColorBrush(Color.FromRgb(r, g, b));
         };
 
-        Func<int, int, int, int, NumericUpDown> createNum = delegate(int min, int max, int val, int decimals)
+        // Find controls
+        var txtVerBadge = (TextBlock)win.FindName("TxtVerBadge");
+        var bdChanBadge = (Border)win.FindName("BdChanBadge");
+        var txtChanBadge = (TextBlock)win.FindName("TxtChanBadge");
+        var txtStatus = (TextBlock)win.FindName("TxtStatus");
+
+        var navBtns = new Button[]
         {
-            var num = new NumericUpDown
-            {
-                Minimum = min,
-                Maximum = max,
-                DecimalPlaces = decimals,
-                BackColor = bgInput,
-                ForeColor = textPrimary,
-                BorderStyle = BorderStyle.FixedSingle,
-                Width = 115,
-                TextAlign = HorizontalAlignment.Right
-            };
-            if (val < min) val = min;
-            if (val > max) val = max;
-            num.Value = val;
-            return num;
+            (Button)win.FindName("NavBtn0"),
+            (Button)win.FindName("NavBtn1"),
+            (Button)win.FindName("NavBtn2"),
+            (Button)win.FindName("NavBtn3"),
+            (Button)win.FindName("NavBtn4")
+        };
+        var tabPanels = new UIElement[]
+        {
+            (UIElement)win.FindName("TabPanel0"),
+            (UIElement)win.FindName("TabPanel1"),
+            (UIElement)win.FindName("TabPanel2"),
+            (UIElement)win.FindName("TabPanel3"),
+            (UIElement)win.FindName("TabPanel4")
         };
 
-        // Header with modern pill badges
-        var header = new Panel { Dock = DockStyle.Top, Height = 48, BackColor = bgBar };
-        header.Paint += delegate(object sender, PaintEventArgs e)
-        {
-            using (var pen = new Pen(borderSubtle, 1))
-                e.Graphics.DrawLine(pen, 0, header.Height - 1, header.Width, header.Height - 1);
-        };
-        var lblHeader = new Label
-        {
-            Text = "💰 Bankheist Settings",
-            UseMnemonic = false,
-            Font = fontTitle,
-            ForeColor = textPrimary,
-            AutoSize = true,
-            Location = new Point(16, 13)
-        };
-        var lblVerBadge = new Label
-        {
-            Text = "v" + ScriptVersion,
-            UseMnemonic = false,
-            Font = fontBadge,
-            ForeColor = Color.FromArgb(204, 168, 255),
-            BackColor = accentPurpleBg,
-            Padding = new Padding(6, 3, 6, 3),
-            AutoSize = true,
-            Location = new Point(195, 14)
-        };
-        var lblChanBadge = new Label
-        {
-            Text = "CHANNEL: " + working.UpdateChannel.ToUpperInvariant(),
-            UseMnemonic = false,
-            Font = fontBadge,
-            ForeColor = working.UpdateChannel == "dev" ? Color.FromArgb(251, 191, 36) : Color.FromArgb(74, 222, 128),
-            BackColor = working.UpdateChannel == "dev" ? accentAmberBg : Color.FromArgb(22, 54, 36),
-            Padding = new Padding(6, 3, 6, 3),
-            AutoSize = true,
-            Location = new Point(282, 14)
-        };
-        header.Controls.Add(lblHeader);
-        header.Controls.Add(lblVerBadge);
-        header.Controls.Add(lblChanBadge);
-
-        // Custom Dark Navigation Tab Bar (replaces white WinForms TabControl!)
-        var navBar = new Panel { Dock = DockStyle.Top, Height = 42, BackColor = bgNav };
-        navBar.Paint += delegate(object sender, PaintEventArgs e)
-        {
-            using (var pen = new Pen(borderSubtle, 1))
-                e.Graphics.DrawLine(pen, 0, navBar.Height - 1, navBar.Width, navBar.Height - 1);
-        };
-        var navAccentLine = new Panel { Height = 3, BackColor = accentPurple, Top = 39 };
-        navBar.Controls.Add(navAccentLine);
-
-        // Footer with FlowLayoutPanel so Save/Cancel/Defaults are ALWAYS visible on right
-        var footer = new Panel { Dock = DockStyle.Bottom, Height = 54, BackColor = bgBar };
-        footer.Paint += delegate(object sender, PaintEventArgs e)
-        {
-            using (var pen = new Pen(borderSubtle, 1))
-                e.Graphics.DrawLine(pen, 0, 0, footer.Width, 0);
-        };
-        var lblStatus = new Label
-        {
-            Text = "● Bereit  •  " + FormatChatSafePath(GetSettingsFilePath(), false),
-            UseMnemonic = false,
-            ForeColor = textMuted,
-            Font = fontSmall,
-            AutoSize = true,
-            Location = new Point(16, 19)
-        };
-
-        var footerBtns = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Right,
-            FlowDirection = FlowDirection.RightToLeft,
-            WrapContents = false,
-            AutoSize = true,
-            BackColor = bgBar,
-            Padding = new Padding(0, 10, 14, 0)
-        };
-        var btnSave = createBtn("💾 Speichern", accentPurple);
-        btnSave.Width = 130;
-        btnSave.Margin = new Padding(8, 0, 0, 0);
-
-        var btnCancel = createBtn("Abbrechen", Color.FromArgb(44, 44, 58));
-        btnCancel.Width = 105;
-        btnCancel.Margin = new Padding(8, 0, 0, 0);
-
-        var btnDefaults = createBtn("Standardwerte", Color.FromArgb(44, 44, 58));
-        btnDefaults.Width = 125;
-        btnDefaults.Margin = new Padding(8, 0, 0, 0);
-
-        footerBtns.Controls.Add(btnSave);
-        footerBtns.Controls.Add(btnCancel);
-        footerBtns.Controls.Add(btnDefaults);
-        footer.Controls.Add(lblStatus);
-        footer.Controls.Add(footerBtns);
-
-        // Content Host & 5 Dark Tab Panels
-        var contentHost = new Panel { Dock = DockStyle.Fill, BackColor = bgWindow };
-        var tab1 = new Panel { Dock = DockStyle.Fill, BackColor = bgWindow, Visible = true };
-        var tab2 = new Panel { Dock = DockStyle.Fill, BackColor = bgWindow, Visible = false };
-        var tab3 = new Panel { Dock = DockStyle.Fill, BackColor = bgWindow, Visible = false };
-        var tab4 = new Panel { Dock = DockStyle.Fill, BackColor = bgWindow, Visible = false };
-        var tab5 = new Panel { Dock = DockStyle.Fill, BackColor = bgWindow, Visible = false };
-        Panel[] tabPanels = new Panel[] { tab1, tab2, tab3, tab4, tab5 };
-        foreach (var tp in tabPanels) contentHost.Controls.Add(tp);
-
-        string[] navTitles = new string[]
-        {
-            "1. Gameplay & Rollen",
-            "2. Punktesystem",
-            "3. Sprache & Texte",
-            "4. Update & Kanal",
-            "5. System & Status"
-        };
-        var navButtons = new Button[navTitles.Length];
-        int navX = 12;
-        Action<int> selectTab = delegate(int activeIdx)
+        Action<int> selectTab = delegate(int idx)
         {
             for (int i = 0; i < tabPanels.Length; i++)
             {
-                bool isActive = (i == activeIdx);
-                tabPanels[i].Visible = isActive;
-                if (navButtons[i] != null)
-                {
-                    navButtons[i].ForeColor = isActive ? Color.White : textMuted;
-                    navButtons[i].BackColor = isActive ? Color.FromArgb(36, 32, 52) : bgNav;
-                    navButtons[i].Font = isActive ? fontBold : fontBase;
-                }
-            }
-            if (navButtons[activeIdx] != null)
-            {
-                navAccentLine.Left = navButtons[activeIdx].Left;
-                navAccentLine.Width = navButtons[activeIdx].Width;
-                navAccentLine.BringToFront();
+                bool active = (i == idx);
+                tabPanels[i].Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+                navBtns[i].Foreground = active ? brush(255, 255, 255) : brush(154, 154, 176);
+                navBtns[i].Background = active ? brush(34, 29, 49) : Brushes.Transparent;
+                navBtns[i].BorderBrush = active ? brush(145, 70, 255) : Brushes.Transparent;
+                navBtns[i].FontWeight = active ? FontWeights.Bold : FontWeights.Medium;
             }
         };
-
-        for (int i = 0; i < navTitles.Length; i++)
+        for (int i = 0; i < navBtns.Length; i++)
         {
-            int tabIdx = i;
-            int btnWidth = (i == 0) ? 168 : (i == 2 ? 156 : 148);
-            var nb = new Button
-            {
-                Text = navTitles[i],
-                UseMnemonic = false,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = bgNav,
-                ForeColor = textMuted,
-                Font = fontBase,
-                Cursor = Cursors.Hand,
-                Location = new Point(navX, 0),
-                Size = new Size(btnWidth, 39)
-            };
-            nb.FlatAppearance.BorderSize = 0;
-            nb.Click += delegate { selectTab(tabIdx); };
-            navButtons[i] = nb;
-            navBar.Controls.Add(nb);
-            navX += btnWidth + 4;
+            int target = i;
+            navBtns[i].Click += delegate { selectTab(target); };
         }
         selectTab(0);
 
-        // =====================================================================
-        // TAB 1: GAMEPLAY & ROLLEN
-        // =====================================================================
-        var cardGame = createCard("EINSÄTZE & ZEITEN");
-        cardGame.SetBounds(14, 14, 450, 470);
-
-        var numMinBet = createNum(1, 10000000, (int)Math.Min(int.MaxValue, working.MinBet), 0);
-        var numMaxBet = createNum(1, 10000000, (int)Math.Min(int.MaxValue, working.MaxBet), 0);
-        var numMinPart = createNum(1, 500, working.MinParticipants, 0);
-        var numMult = new NumericUpDown
+        Action<string> applyChanBadge = delegate(string ch)
         {
-            Minimum = 0.1m,
-            Maximum = 100.0m,
-            DecimalPlaces = 2,
-            Increment = 0.1m,
-            Value = (decimal)Math.Max(0.1, Math.Min(100.0, working.WinMultiplier)),
-            BackColor = bgInput,
-            ForeColor = textPrimary,
-            BorderStyle = BorderStyle.FixedSingle,
-            Width = 115,
-            TextAlign = HorizontalAlignment.Right
+            bool isDev = string.Equals(ch, "dev", StringComparison.OrdinalIgnoreCase);
+            txtVerBadge.Text = "v" + ScriptVersion;
+            txtChanBadge.Text = "CHANNEL: " + (isDev ? "DEV" : "STABLE");
+            txtChanBadge.Foreground = isDev ? brush(251, 191, 36) : brush(74, 222, 128);
+            bdChanBadge.Background = isDev ? brush(58, 43, 18) : brush(20, 50, 34);
+            bdChanBadge.BorderBrush = isDev ? brush(180, 116, 9) : brush(34, 197, 94);
         };
-        var numJoinTime = createNum(5, 3600, working.JoinTime, 0);
-        var numCooldown = createNum(0, 86400, working.Cooldown, 0);
+        applyChanBadge(working.UpdateChannel);
+        txtStatus.Text = "Bereit  •  " + FormatChatSafePath(GetSettingsFilePath(), false);
 
-        Action<Panel, string, string, Control, int> addRow = delegate(Panel p, string lblText, string hint, Control ctrl, int y)
-        {
-            p.Controls.Add(new Label { Text = lblText, UseMnemonic = false, ForeColor = textPrimary, Location = new Point(16, y), AutoSize = true });
-            p.Controls.Add(new Label { Text = hint, UseMnemonic = false, ForeColor = textMuted, Font = fontSmall, Location = new Point(16, y + 18), AutoSize = true });
-            ctrl.Location = new Point(p.Width - ctrl.Width - 18, y + 4);
-            p.Controls.Add(ctrl);
-        };
+        // Tab 1 controls
+        var txtMinBet = (TextBox)win.FindName("TxtMinBet");
+        var txtMaxBet = (TextBox)win.FindName("TxtMaxBet");
+        var txtMinPart = (TextBox)win.FindName("TxtMinPart");
+        var txtMult = (TextBox)win.FindName("TxtMult");
+        var txtJoinTime = (TextBox)win.FindName("TxtJoinTime");
+        var txtCooldown = (TextBox)win.FindName("TxtCooldown");
+        var sldBc = (Slider)win.FindName("SldChanceBc");
+        var sldMod = (Slider)win.FindName("SldChanceMod");
+        var sldVip = (Slider)win.FindName("SldChanceVip");
+        var sldUser = (Slider)win.FindName("SldChanceUser");
+        var lblBc = (TextBlock)win.FindName("LblChanceBc");
+        var lblMod = (TextBlock)win.FindName("LblChanceMod");
+        var lblVip = (TextBlock)win.FindName("LblChanceVip");
+        var lblUser = (TextBlock)win.FindName("LblChanceUser");
+        var txtCalcPreview = (TextBlock)win.FindName("TxtCalcPreview");
 
-        addRow(cardGame, "Min. Einsatz (heistMinBet)", "Mindesteinsatz pro Teilnehmer", numMinBet, 48);
-        addRow(cardGame, "Max. Einsatz (heistMaxBet)", "Höchsteinsatz (auch für !heist all)", numMaxBet, 110);
-        addRow(cardGame, "Min. Teilnehmer (heistMinParticipants)", "Darunter Abbruch + Rückerstattung", numMinPart, 172);
-        addRow(cardGame, "Gewinn-Multiplikator (heistWinMultiplier)", "Gesamtauszahlung = Einsatz × Faktor", numMult, 234);
-        addRow(cardGame, "Beitrittszeit in Sek. (heistJoinTime)", "Dauer der Lobby-Phase", numJoinTime, 296);
-        addRow(cardGame, "Cooldown in Sek. (heistCooldown)", "Sperrzeit nach einem Raubzug (0 = aus)", numCooldown, 358);
+        // Tab 2 controls
+        var rbPtsSb = (RadioButton)win.FindName("RbPtsSb");
+        var rbPtsSe = (RadioButton)win.FindName("RbPtsSe");
+        var txtWordPoints = (TextBox)win.FindName("TxtWordPoints");
+        var txtApiTimeout = (TextBox)win.FindName("TxtApiTimeout");
+        var txtPtsVar = (TextBox)win.FindName("TxtPtsVar");
+        var txtDefPts = (TextBox)win.FindName("TxtDefPts");
+        var txtSeChan = (TextBox)win.FindName("TxtSeChan");
+        var pwdSeJwt = (PasswordBox)win.FindName("PwdSeJwt");
+        var txtSeJwtPlain = (TextBox)win.FindName("TxtSeJwtPlain");
+        var btnToggleJwt = (Button)win.FindName("BtnToggleJwt");
+        var btnTestPts = (Button)win.FindName("BtnTestPts");
 
-        var cardRoles = createCard("ÜBERLEBENSCHANCEN NACH ROLLE (0 – 100 %)");
-        cardRoles.SetBounds(480, 14, 450, 470);
+        // Tab 3 controls
+        var cmbLang = (ComboBox)win.FindName("CmbLang");
+        var btnLoadTemplate = (Button)win.FindName("BtnLoadTemplate");
+        var btnResetTexts = (Button)win.FindName("BtnResetTexts");
+        var listMsgs = (ListBox)win.FindName("ListMsgs");
+        var lblEditKey = (TextBlock)win.FindName("LblEditKey");
+        var txtMsgEditor = (TextBox)win.FindName("TxtMsgEditor");
+        var wrapChips = (WrapPanel)win.FindName("WrapChips");
+        var txtMsgPreview = (TextBlock)win.FindName("TxtMsgPreview");
 
-        var numChanceBc = createNum(0, 100, working.ChanceBroadcaster, 0);
-        var numChanceMod = createNum(0, 100, working.ChanceMod, 0);
-        var numChanceVip = createNum(0, 100, working.ChanceVip, 0);
-        var numChanceUser = createNum(0, 100, working.ChanceUser, 0);
+        // Tab 4 controls
+        var txtUpdBannerVer = (TextBlock)win.FindName("TxtUpdBannerVer");
+        var txtUpdBannerStatus = (TextBlock)win.FindName("TxtUpdBannerStatus");
+        var rbChanStable = (RadioButton)win.FindName("RbChanStable");
+        var rbChanDev = (RadioButton)win.FindName("RbChanDev");
+        var chkAutoUpd = (CheckBox)win.FindName("ChkAutoUpd");
+        var chkNotifyChat = (CheckBox)win.FindName("ChkNotifyChat");
+        var btnCheckNow = (Button)win.FindName("BtnCheckNow");
+        var btnDlUpdate = (Button)win.FindName("BtnDlUpdate");
+        var btnDlFull = (Button)win.FindName("BtnDlFull");
+        var btnRollback = (Button)win.FindName("BtnRollback");
+        var btnOpenUpdDir = (Button)win.FindName("BtnOpenUpdDir");
 
-        Action<Panel, string, NumericUpDown, int> addChanceSlider = delegate(Panel p, string title, NumericUpDown num, int y)
-        {
-            p.Controls.Add(new Label { Text = title, ForeColor = textPrimary, Location = new Point(16, y), AutoSize = true });
-            num.Width = 70;
-            num.Location = new Point(p.Width - 88, y - 2);
-            var bar = new TrackBar
-            {
-                Minimum = 0,
-                Maximum = 100,
-                TickFrequency = 10,
-                Value = (int)num.Value,
-                Location = new Point(14, y + 24),
-                Width = p.Width - 32,
-                BackColor = bgCard
-            };
-            bar.ValueChanged += delegate { if ((int)num.Value != bar.Value) num.Value = bar.Value; };
-            num.ValueChanged += delegate { if (bar.Value != (int)num.Value) bar.Value = (int)num.Value; };
-            p.Controls.Add(num);
-            p.Controls.Add(bar);
-        };
+        // Tab 5 controls
+        var txtJoinTimer = (TextBox)win.FindName("TxtJoinTimer");
+        var txtCdTimer = (TextBox)win.FindName("TxtCdTimer");
+        var chkDebug = (CheckBox)win.FindName("ChkDebug");
+        var btnOpenPluginDir = (Button)win.FindName("BtnOpenPluginDir");
+        var btnMigrate = (Button)win.FindName("BtnMigrate");
+        var txtLiveBox = (TextBlock)win.FindName("TxtLiveBox");
+        var btnRefreshLive = (Button)win.FindName("BtnRefreshLive");
+        var btnRunSetup = (Button)win.FindName("BtnRunSetup");
+        var btnResetCd = (Button)win.FindName("BtnResetCd");
+        var btnAbortLobby = (Button)win.FindName("BtnAbortLobby");
 
-        addChanceSlider(cardRoles, "👑 Broadcaster (heistChanceBroadcaster)", numChanceBc, 48);
-        addChanceSlider(cardRoles, "⚔️ Moderator (heistChanceMod)", numChanceMod, 128);
-        addChanceSlider(cardRoles, "💎 VIP (heistChanceVip)", numChanceVip, 208);
-        addChanceSlider(cardRoles, "👤 Zuschauer (heistChanceUser)", numChanceUser, 288);
+        // Footer buttons
+        var btnDefaults = (Button)win.FindName("BtnDefaults");
+        var btnCancel = (Button)win.FindName("BtnCancel");
+        var btnSave = (Button)win.FindName("BtnSave");
 
-        var lblCalcPreview = new Label
-        {
-            BackColor = bgInput,
-            ForeColor = textMuted,
-            BorderStyle = BorderStyle.FixedSingle,
-            Padding = new Padding(10),
-            Location = new Point(16, 375),
-            Size = new Size(416, 74)
-        };
+        string[] langCodes = new string[] { "de", "en", "es", "fr", "pt-br", "tr", "nl", "pl", "custom" };
+        foreach (string lc in langCodes) cmbLang.Items.Add(lc);
+        foreach (string k in MessageKeys) listMsgs.Items.Add(k);
+
+        bool jwtVisible = false;
+        Func<string> getCurrentJwt = delegate { return jwtVisible ? (txtSeJwtPlain.Text ?? "") : (pwdSeJwt.Password ?? ""); };
+
         Action updateCalcPreview = delegate
         {
-            long maxB = (long)numMaxBet.Value;
-            double m = (double)numMult.Value;
-            long exWin = CalculatePayout(500, m);
-            long maxWin = CalculatePayout(maxB, m);
-            lblCalcPreview.Text = $"📊 Live-Rechenbeispiel:\r\n" +
-                                  $"500 Einsatz × {m.ToString("0.00", CultureInfo.InvariantCulture)} = {exWin} Auszahlung (+{exWin - 500} Gewinn)\r\n" +
+            long maxB = TryConvertToLong(txtMaxBet.Text, out long parsedMax) ? Math.Max(1, parsedMax) : 2000;
+            double mult = TryConvertToDouble(txtMult.Text, out double parsedMult) && parsedMult > 0 ? parsedMult : 1.8;
+            long exWin = CalculatePayout(500, mult);
+            long maxWin = CalculatePayout(maxB, mult);
+            txtCalcPreview.Text = $"📊 Live-Rechenbeispiel:\n" +
+                                  $"500 Einsatz × {mult.ToString("0.00", CultureInfo.InvariantCulture)} = {exWin} Auszahlung (+{exWin - 500} Gewinn)\n" +
                                   $"Max ({maxB}) → {maxWin} Auszahlung (+{maxWin - maxB} Gewinn)";
         };
-        numMaxBet.ValueChanged += delegate { updateCalcPreview(); };
-        numMult.ValueChanged += delegate { updateCalcPreview(); };
-        updateCalcPreview();
-        cardRoles.Controls.Add(lblCalcPreview);
 
-        tab1.Controls.Add(cardGame);
-        tab1.Controls.Add(cardRoles);
-
-        // =====================================================================
-        // TAB 2: PUNKTESYSTEM
-        // =====================================================================
-        var cardPtsProv = createCard("PUNKTESYSTEM-ANBIETER");
-        cardPtsProv.SetBounds(14, 14, 450, 470);
-
-        var rbPtsSb = new RadioButton { Text = "Streamer.bot (Lokal / Persistent User Variable)", ForeColor = textPrimary, Checked = working.PointsSystem == "streamerbot", AutoSize = true, Location = new Point(18, 52) };
-        var rbPtsSe = new RadioButton { Text = "StreamElements (Loyalty API via Channel-ID & JWT)", ForeColor = textPrimary, Checked = working.PointsSystem == "streamelements", AutoSize = true, Location = new Point(18, 92) };
-        cardPtsProv.Controls.Add(rbPtsSb);
-        cardPtsProv.Controls.Add(rbPtsSe);
-
-        var txtWordPoints = new TextBox { Text = working.WordPoints, BackColor = bgInput, ForeColor = textPrimary, BorderStyle = BorderStyle.FixedSingle, Width = 180 };
-        var numApiTimeout = createNum(1000, 30000, working.PointsApiTimeoutMs, 0);
-        addRow(cardPtsProv, "Währungsname (heistWordPoints)", "Leer = Sprach-Standard (z. B. Punkte / Points)", txtWordPoints, 155);
-        addRow(cardPtsProv, "API-Timeout in ms", "Zeitlimit für StreamElements-Anfragen", numApiTimeout, 225);
-
-        var lblSecretNote = new Label
+        Action updateProviderState = delegate
         {
-            Text = "🔒 Sicherheits-Hinweis:\r\nDer StreamElements JWT-Token wird NICHT in settings.json gespeichert, sondern separat unter:\r\nplugins\\sbot_bankheist\\data\\streamelements_jwt.txt",
-            BackColor = bgInput,
-            ForeColor = textMuted,
-            BorderStyle = BorderStyle.FixedSingle,
-            Padding = new Padding(10),
-            Location = new Point(16, 320),
-            Size = new Size(416, 115)
+            bool isSe = rbPtsSe.IsChecked == true;
+            txtPtsVar.IsEnabled = !isSe;
+            txtDefPts.IsEnabled = !isSe;
+            txtSeChan.IsEnabled = isSe;
+            pwdSeJwt.IsEnabled = isSe;
+            txtSeJwtPlain.IsEnabled = isSe;
+            btnToggleJwt.IsEnabled = isSe;
         };
-        cardPtsProv.Controls.Add(lblSecretNote);
 
-        var cardPtsCfg = createCard("ANBIETER-KONFIGURATION");
-        cardPtsCfg.SetBounds(480, 14, 450, 470);
-
-        var txtPtsVar = new TextBox { Text = working.PointsVariable, BackColor = bgInput, ForeColor = textPrimary, BorderStyle = BorderStyle.FixedSingle, Width = 180 };
-        var numDefPts = createNum(0, 10000000, (int)Math.Min(int.MaxValue, working.DefaultPoints), 0);
-        var txtSeChan = new TextBox { Text = working.StreamElementsChannelId, BackColor = bgInput, ForeColor = textPrimary, BorderStyle = BorderStyle.FixedSingle, Width = 190 };
-        var txtSeJwt = new TextBox { Text = workingJwt, BackColor = bgInput, ForeColor = textPrimary, BorderStyle = BorderStyle.FixedSingle, Width = 152, UseSystemPasswordChar = true };
-        var btnToggleJwt = createBtn("👁", Color.FromArgb(44, 44, 58));
-        btnToggleJwt.Size = new Size(34, 24);
-        btnToggleJwt.Click += delegate { txtSeJwt.UseSystemPasswordChar = !txtSeJwt.UseSystemPasswordChar; };
-
-        addRow(cardPtsCfg, "Streamer.bot User-Variable", "Name der Persistent User Variable", txtPtsVar, 52);
-        addRow(cardPtsCfg, "Startpunkte (neue User)", "Wird bei erstem Aufruf gutgeschrieben", numDefPts, 116);
-        addRow(cardPtsCfg, "StreamElements Channel ID", "Account-ID aus StreamElements", txtSeChan, 200);
-
-        cardPtsCfg.Controls.Add(new Label { Text = "StreamElements JWT-Token", ForeColor = textPrimary, Location = new Point(16, 266), AutoSize = true });
-        cardPtsCfg.Controls.Add(new Label { Text = "Separat in data\\streamelements_jwt.txt", ForeColor = textMuted, Font = fontSmall, Location = new Point(16, 284), AutoSize = true });
-        txtSeJwt.Location = new Point(cardPtsCfg.Width - 208, 270);
-        btnToggleJwt.Location = new Point(cardPtsCfg.Width - 52, 269);
-        cardPtsCfg.Controls.Add(txtSeJwt);
-        cardPtsCfg.Controls.Add(btnToggleJwt);
-
-        Action updatePointsProviderEnable = delegate
+        Action<BankheistSettings> bindToUi = delegate(BankheistSettings s)
         {
-            bool isSe = rbPtsSe.Checked;
-            txtPtsVar.Enabled = !isSe;
-            numDefPts.Enabled = !isSe;
-            txtSeChan.Enabled = isSe;
-            txtSeJwt.Enabled = isSe;
-            btnToggleJwt.Enabled = isSe;
+            txtMinBet.Text = s.MinBet.ToString(CultureInfo.InvariantCulture);
+            txtMaxBet.Text = s.MaxBet.ToString(CultureInfo.InvariantCulture);
+            txtMinPart.Text = s.MinParticipants.ToString(CultureInfo.InvariantCulture);
+            txtMult.Text = s.WinMultiplier.ToString("0.00", CultureInfo.InvariantCulture);
+            txtJoinTime.Text = s.JoinTime.ToString(CultureInfo.InvariantCulture);
+            txtCooldown.Text = s.Cooldown.ToString(CultureInfo.InvariantCulture);
+
+            sldBc.Value = ClampPercentage(s.ChanceBroadcaster);
+            sldMod.Value = ClampPercentage(s.ChanceMod);
+            sldVip.Value = ClampPercentage(s.ChanceVip);
+            sldUser.Value = ClampPercentage(s.ChanceUser);
+            lblBc.Text = ((int)sldBc.Value) + " %";
+            lblMod.Text = ((int)sldMod.Value) + " %";
+            lblVip.Text = ((int)sldVip.Value) + " %";
+            lblUser.Text = ((int)sldUser.Value) + " %";
+            updateCalcPreview();
+
+            rbPtsSe.IsChecked = s.PointsSystem == "streamelements";
+            rbPtsSb.IsChecked = s.PointsSystem != "streamelements";
+            txtWordPoints.Text = s.WordPoints ?? "";
+            txtApiTimeout.Text = s.PointsApiTimeoutMs.ToString(CultureInfo.InvariantCulture);
+            txtPtsVar.Text = s.PointsVariable ?? "points";
+            txtDefPts.Text = s.DefaultPoints.ToString(CultureInfo.InvariantCulture);
+            txtSeChan.Text = s.StreamElementsChannelId ?? "";
+            updateProviderState();
+
+            cmbLang.SelectedItem = NormalizeLanguage(s.Language);
+            rbChanDev.IsChecked = s.UpdateChannel == "dev";
+            rbChanStable.IsChecked = s.UpdateChannel != "dev";
+            chkAutoUpd.IsChecked = s.CheckForUpdates;
+            chkNotifyChat.IsChecked = s.UpdateNotifyChat;
+            txtUpdBannerVer.Text = $"v{ScriptVersion} ({s.UpdateChannel.ToUpperInvariant()})";
+
+            txtJoinTimer.Text = s.JoinTimerId ?? "";
+            txtCdTimer.Text = s.CooldownTimerId ?? "";
+            chkDebug.IsChecked = s.DebugApiErrors;
+            txtLiveBox.Text = GetLiveStatusSummary();
         };
-        rbPtsSb.CheckedChanged += delegate { updatePointsProviderEnable(); };
-        rbPtsSe.CheckedChanged += delegate { updatePointsProviderEnable(); };
-        updatePointsProviderEnable();
 
-        var btnTestPts = createBtn("🔌 Punktesystem testen", Color.FromArgb(44, 44, 58));
-        btnTestPts.SetBounds(16, 395, 416, 36);
-        btnTestPts.Click += delegate
+        pwdSeJwt.Password = workingJwt;
+        txtSeJwtPlain.Text = workingJwt;
+        bindToUi(working);
+
+        // Slider & preview events
+        sldBc.ValueChanged += delegate { lblBc.Text = ((int)sldBc.Value) + " %"; };
+        sldMod.ValueChanged += delegate { lblMod.Text = ((int)sldMod.Value) + " %"; };
+        sldVip.ValueChanged += delegate { lblVip.Text = ((int)sldVip.Value) + " %"; };
+        sldUser.ValueChanged += delegate { lblUser.Text = ((int)sldUser.Value) + " %"; };
+        txtMaxBet.TextChanged += delegate { updateCalcPreview(); };
+        txtMult.TextChanged += delegate { updateCalcPreview(); };
+
+        // Tab 2 events
+        rbPtsSb.Checked += delegate { updateProviderState(); };
+        rbPtsSe.Checked += delegate { updateProviderState(); };
+        btnToggleJwt.Click += delegate
         {
-            if (rbPtsSe.Checked)
+            if (!jwtVisible)
             {
-                if (string.IsNullOrWhiteSpace(txtSeChan.Text) || string.IsNullOrWhiteSpace(txtSeJwt.Text))
-                {
-                    MessageBox.Show("Bitte zuerst StreamElements Channel ID und JWT-Token eingeben.", "Verbindungstest", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
-                }
-                MessageBox.Show("StreamElements Channel ID und JWT sind ausgefüllt. Bitte speichern und per !raub status im Chat prüfen.", "Verbindungstest", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                txtSeJwtPlain.Text = pwdSeJwt.Password;
+                pwdSeJwt.Visibility = Visibility.Collapsed;
+                txtSeJwtPlain.Visibility = Visibility.Visible;
+                jwtVisible = true;
             }
             else
             {
-                MessageBox.Show($"Streamer.bot Punktesystem aktiv.\r\nVariable: '{txtPtsVar.Text.Trim()}'\r\nStartpunkte: {numDefPts.Value}", "Verbindungstest", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                pwdSeJwt.Password = txtSeJwtPlain.Text;
+                txtSeJwtPlain.Visibility = Visibility.Collapsed;
+                pwdSeJwt.Visibility = Visibility.Visible;
+                jwtVisible = false;
             }
         };
-        cardPtsCfg.Controls.Add(btnTestPts);
-
-        tab2.Controls.Add(cardPtsProv);
-        tab2.Controls.Add(cardPtsCfg);
-
-        // =====================================================================
-        // TAB 3: SPRACHE & TEXTE
-        // =====================================================================
-        var topLangBar = new Panel { BackColor = bgCard, BorderStyle = BorderStyle.FixedSingle, Location = new Point(14, 14), Size = new Size(916, 52) };
-        topLangBar.Controls.Add(new Label { Text = "Sprache (heistLanguage):", ForeColor = textPrimary, AutoSize = true, Location = new Point(14, 17) });
-
-        var cmbLang = new ComboBox
+        btnTestPts.Click += delegate
         {
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            BackColor = bgInput,
-            ForeColor = textPrimary,
-            Location = new Point(180, 13),
-            Width = 220
+            if (rbPtsSe.IsChecked == true)
+            {
+                if (string.IsNullOrWhiteSpace(txtSeChan.Text) || string.IsNullOrWhiteSpace(getCurrentJwt()))
+                {
+                    MessageBox.Show(win, "Bitte zuerst StreamElements Channel ID und JWT-Token eingeben.", "Verbindungstest", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                MessageBox.Show(win, "StreamElements Channel ID und JWT sind hinterlegt. Nach dem Speichern per !raub status im Chat prüfen.", "Verbindungstest", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            else
+            {
+                MessageBox.Show(win, $"Streamer.bot Punktesystem aktiv.\nVariable: '{txtPtsVar.Text.Trim()}'\nStartpunkte: {txtDefPts.Text.Trim()}", "Verbindungstest", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
         };
-        string[] langCodes = new string[] { "de", "en", "es", "fr", "pt-br", "tr", "nl", "pl", "custom" };
-        foreach (string lc in langCodes) cmbLang.Items.Add(lc);
-        int langIdx = Array.IndexOf(langCodes, NormalizeLanguage(working.Language));
-        cmbLang.SelectedIndex = langIdx >= 0 ? langIdx : 0;
 
-        var btnLoadTemplate = createBtn("📋 Vorlage aus DE laden", Color.FromArgb(44, 44, 58));
-        btnLoadTemplate.SetBounds(420, 10, 190, 30);
-        var btnResetTexts = createBtn("↺ Custom-Texte leeren", Color.FromArgb(44, 44, 58));
-        btnResetTexts.SetBounds(620, 10, 170, 30);
-
-        topLangBar.Controls.Add(cmbLang);
-        topLangBar.Controls.Add(btnLoadTemplate);
-        topLangBar.Controls.Add(btnResetTexts);
-
-        var cardMsgList = createCard("NACHRICHTEN-KEYS (30 TEXTE)");
-        cardMsgList.SetBounds(14, 78, 300, 406);
-
-        var listMsgs = new ListBox
-        {
-            BackColor = bgInput,
-            ForeColor = textPrimary,
-            BorderStyle = BorderStyle.FixedSingle,
-            Location = new Point(14, 42),
-            Size = new Size(270, 348)
-        };
-        foreach (string k in MessageKeys) listMsgs.Items.Add(k);
-        cardMsgList.Controls.Add(listMsgs);
-
-        var cardMsgEdit = createCard("TEXT-EDITOR & LIVE-VORSCHAU (CUSTOM-MODUS)");
-        cardMsgEdit.SetBounds(328, 78, 602, 406);
-
-        var txtMsgEditor = new TextBox
-        {
-            Multiline = true,
-            ScrollBars = ScrollBars.Vertical,
-            BackColor = bgInput,
-            ForeColor = textPrimary,
-            BorderStyle = BorderStyle.FixedSingle,
-            Location = new Point(16, 44),
-            Size = new Size(568, 120)
-        };
-        cardMsgEdit.Controls.Add(txtMsgEditor);
-
-        var flowChips = new FlowLayoutPanel
-        {
-            Location = new Point(14, 174),
-            Size = new Size(572, 68),
-            BackColor = bgCard,
-            AutoScroll = true
-        };
-        string[] commonPlaceholders = new string[] { "%user%", "%command%", "%amount%", "%min%", "%max%", "%remainingTime%", "%cooldown%", "%survivors%", "%caught%", "%payout%", "%currentPoints%", "%totalBet%", "%players%", "%latestVersion%", "%filePath%" };
-        foreach (string ph in commonPlaceholders)
+        // Tab 3 events & placeholder chips
+        string[] placeholders = new string[] { "%user%", "%command%", "%amount%", "%min%", "%max%", "%remainingTime%", "%cooldown%", "%survivors%", "%caught%", "%payout%", "%currentPoints%", "%totalBet%", "%players%", "%latestVersion%", "%filePath%" };
+        foreach (string ph in placeholders)
         {
             string token = ph;
-            var chip = createBtn(token, Color.FromArgb(62, 42, 104));
-            chip.Height = 24;
-            chip.AutoSize = true;
-            chip.Font = fontSmall;
+            var chip = new Button
+            {
+                Content = token,
+                Background = brush(46, 34, 72),
+                Foreground = brush(212, 181, 255),
+                BorderBrush = brush(107, 63, 160),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 3, 8, 3),
+                Margin = new Thickness(0, 0, 5, 5),
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 11
+            };
             chip.Click += delegate
             {
-                int pos = txtMsgEditor.SelectionStart;
-                txtMsgEditor.Text = txtMsgEditor.Text.Insert(pos, token);
-                txtMsgEditor.SelectionStart = pos + token.Length;
+                int pos = txtMsgEditor.CaretIndex;
+                txtMsgEditor.Text = (txtMsgEditor.Text ?? "").Insert(pos, token);
+                txtMsgEditor.CaretIndex = pos + token.Length;
                 txtMsgEditor.Focus();
             };
-            flowChips.Controls.Add(chip);
+            wrapChips.Children.Add(chip);
         }
-        cardMsgEdit.Controls.Add(flowChips);
-
-        var lblMsgPreview = new Label
-        {
-            BackColor = bgInput,
-            ForeColor = textMuted,
-            BorderStyle = BorderStyle.FixedSingle,
-            Padding = new Padding(10),
-            Location = new Point(16, 254),
-            Size = new Size(568, 134)
-        };
-        cardMsgEdit.Controls.Add(lblMsgPreview);
 
         bool suppressMsgEdit = false;
         Action refreshMsgPreview = delegate
@@ -4663,10 +5034,10 @@ public class CPHInline
                 .Replace("%user%", "NeoShadow02")
                 .Replace("%command%", "!raub")
                 .Replace("%amount%", "500")
-                .Replace("%min%", numMinBet.Value.ToString(CultureInfo.InvariantCulture))
-                .Replace("%max%", numMaxBet.Value.ToString(CultureInfo.InvariantCulture))
-                .Replace("%remainingTime%", numJoinTime.Value.ToString(CultureInfo.InvariantCulture))
-                .Replace("%cooldown%", numCooldown.Value.ToString(CultureInfo.InvariantCulture))
+                .Replace("%min%", txtMinBet.Text)
+                .Replace("%max%", txtMaxBet.Text)
+                .Replace("%remainingTime%", txtJoinTime.Text)
+                .Replace("%cooldown%", txtCooldown.Text)
                 .Replace("%survivors%", "NeoShadow02, ModMax")
                 .Replace("%caught%", "Viewer123")
                 .Replace("%payout%", "1800")
@@ -4676,13 +5047,14 @@ public class CPHInline
                 .Replace("%latestVersion%", "3.0.0")
                 .Replace("%currentVersion%", ScriptVersion)
                 .Replace("%filePath%", ".\\Streamerbot\\plugins\\sbot_bankheist\\updates\\3.0.0\\update.sb");
-            lblMsgPreview.Text = "💬 Live-Chat-Vorschau:\r\nBot: " + preview;
+            txtMsgPreview.Text = "💬 Live-Chat-Vorschau:\nBot: " + preview;
         };
 
-        listMsgs.SelectedIndexChanged += delegate
+        listMsgs.SelectionChanged += delegate
         {
             if (listMsgs.SelectedItem == null) return;
             string key = listMsgs.SelectedItem.ToString();
+            lblEditKey.Text = "✏️ EDITOR: " + key;
             suppressMsgEdit = true;
             string selectedLang = cmbLang.SelectedItem != null ? cmbLang.SelectedItem.ToString() : "de";
             if (working.CustomMessages.TryGetValue(key, out string customVal) && !string.IsNullOrEmpty(customVal))
@@ -4696,8 +5068,7 @@ public class CPHInline
         txtMsgEditor.TextChanged += delegate
         {
             if (suppressMsgEdit || listMsgs.SelectedItem == null) return;
-            string key = listMsgs.SelectedItem.ToString();
-            working.CustomMessages[key] = txtMsgEditor.Text;
+            working.CustomMessages[listMsgs.SelectedItem.ToString()] = txtMsgEditor.Text;
             refreshMsgPreview();
         };
 
@@ -4708,348 +5079,177 @@ public class CPHInline
             foreach (string k in MessageKeys)
                 working.CustomMessages[k] = GetBuiltInMessage(k, srcLang);
             cmbLang.SelectedItem = "custom";
-            if (listMsgs.SelectedIndex >= 0)
-            {
-                int idx = listMsgs.SelectedIndex;
-                listMsgs.ClearSelected();
-                listMsgs.SelectedIndex = idx;
-            }
-            lblStatus.Text = $"● Vorlage aus '{srcLang}' in Custom-Texte übernommen.";
+            int idx = listMsgs.SelectedIndex;
+            listMsgs.SelectedIndex = -1;
+            listMsgs.SelectedIndex = idx >= 0 ? idx : 0;
+            txtStatus.Text = $"Vorlage aus '{srcLang}' in Custom-Texte übernommen.";
         };
 
         btnResetTexts.Click += delegate
         {
             working.CustomMessages.Clear();
-            if (listMsgs.SelectedIndex >= 0)
-            {
-                int idx = listMsgs.SelectedIndex;
-                listMsgs.ClearSelected();
-                listMsgs.SelectedIndex = idx;
-            }
-            lblStatus.Text = "● Custom-Texte geleert (Standard-Sprachtexte aktiv).";
+            int idx = listMsgs.SelectedIndex;
+            listMsgs.SelectedIndex = -1;
+            listMsgs.SelectedIndex = idx >= 0 ? idx : 0;
+            txtStatus.Text = "Custom-Texte geleert (Standard-Sprachtexte aktiv).";
         };
-
         if (listMsgs.Items.Count > 0) listMsgs.SelectedIndex = 0;
 
-        tab3.Controls.Add(topLangBar);
-        tab3.Controls.Add(cardMsgList);
-        tab3.Controls.Add(cardMsgEdit);
-
-        // =====================================================================
-        // TAB 4: UPDATE & KANAL (STABLE / DEV + ROLLBACK)
-        // =====================================================================
-        var bannerUpd = new Panel { BackColor = Color.FromArgb(42, 34, 62), BorderStyle = BorderStyle.FixedSingle, Location = new Point(14, 14), Size = new Size(916, 66) };
-        var lblUpdBanner = new Label
-        {
-            Text = $"Installierte Version: v{ScriptVersion}   |   Aktiver Kanal: {working.UpdateChannel.ToUpperInvariant()}\r\nStatus: Noch nicht geprüft — klicke auf „Jetzt auf Updates prüfen“.",
-            ForeColor = textPrimary,
-            Font = fontBold,
-            AutoSize = true,
-            Location = new Point(16, 14)
-        };
-        bannerUpd.Controls.Add(lblUpdBanner);
-
-        var cardUpdCfg = createCard("UPDATE-KANAL & AUTOMATIK");
-        cardUpdCfg.SetBounds(14, 94, 450, 390);
-
-        var rbChanStable = new RadioButton { Text = "Stable — GitHub Releases (main)", ForeColor = textPrimary, Checked = working.UpdateChannel == "stable", AutoSize = true, Location = new Point(18, 52) };
-        cardUpdCfg.Controls.Add(new Label { Text = "Empfohlen für Live-Betrieb. Lädt nur getestete Releases.", ForeColor = textMuted, Font = fontSmall, Location = new Point(36, 74), AutoSize = true });
-
-        var rbChanDev = new RadioButton { Text = "Dev — Test-Branch (dev)", ForeColor = textPrimary, Checked = working.UpdateChannel == "dev", AutoSize = true, Location = new Point(18, 110) };
-        cardUpdCfg.Controls.Add(new Label { Text = "Für Testbots & v3.0-Vorschau. Zieht direkt vom dev-Branch.", ForeColor = textMuted, Font = fontSmall, Location = new Point(36, 132), AutoSize = true });
-
-        var chkAutoUpd = new CheckBox { Text = "Automatisch beim Start & alle 24h prüfen", ForeColor = textPrimary, Checked = working.CheckForUpdates, AutoSize = true, Location = new Point(18, 185) };
-        var chkNotifyChat = new CheckBox { Text = "Update-Hinweis im Twitch-Chat anzeigen", ForeColor = textPrimary, Checked = working.UpdateNotifyChat, AutoSize = true, Location = new Point(18, 220) };
-
-        cardUpdCfg.Controls.Add(rbChanStable);
-        cardUpdCfg.Controls.Add(rbChanDev);
-        cardUpdCfg.Controls.Add(chkAutoUpd);
-        cardUpdCfg.Controls.Add(chkNotifyChat);
-
-        var cardUpdAct = createCard("AKTIONEN & ROLLBACK");
-        cardUpdAct.SetBounds(480, 94, 450, 390);
-
-        var btnCheckNow = createBtn("🔍 Jetzt auf Updates prüfen", Color.FromArgb(44, 44, 58));
-        btnCheckNow.SetBounds(16, 48, 416, 36);
-
-        var btnDlUpdate = createBtn("⬇️ Update herunterladen (update.sb → Zwischenablage)", accentPurple);
-        btnDlUpdate.SetBounds(16, 96, 416, 38);
-
-        var btnDlFull = createBtn("📥 Voll-Setup laden (import.sb → Zwischenablage)", Color.FromArgb(44, 44, 58));
-        btnDlFull.SetBounds(16, 146, 416, 36);
-
-        var btnRollback = createBtn("↩️ Auf Stable zurückwechseln (Rollback auf Release)", Color.FromArgb(140, 88, 12));
-        btnRollback.FlatAppearance.BorderColor = accentAmber;
-        btnRollback.SetBounds(16, 212, 416, 38);
-
-        var lblRollbackHint = new Label
-        {
-            Text = "Lädt das neueste Stable-Release (z. B. v2.5.1 update.sb) herunter & kopiert es in die Zwischenablage. Alte v2.5.1-Settings-Actions bleiben erhalten!",
-            ForeColor = textMuted,
-            Font = fontSmall,
-            Location = new Point(16, 258),
-            Size = new Size(416, 44)
-        };
-
-        var btnOpenUpdDir = createBtn("📁 Update-Ordner öffnen (plugins\\sbot_bankheist\\updates\\)", Color.FromArgb(44, 44, 58));
-        btnOpenUpdDir.SetBounds(16, 330, 416, 34);
-
+        // Tab 4 events
         btnCheckNow.Click += delegate
         {
-            string selChan = rbChanDev.Checked ? "dev" : "stable";
-            lblUpdBanner.Text = $"Prüfe GitHub ({selChan})...";
+            string selChan = rbChanDev.IsChecked == true ? "dev" : "stable";
+            txtUpdBannerStatus.Text = "Prüfe GitHub...";
             UpdateCheckResult res = CheckUpdateStatusCore(selChan);
-            lblUpdBanner.Text = $"Installiert: v{ScriptVersion}   |   Kanal: {selChan.ToUpperInvariant()}\r\nStatus: {res.Message}";
-            lblStatus.Text = "● " + res.Message;
+            txtUpdBannerVer.Text = $"v{ScriptVersion} ({selChan.ToUpperInvariant()})";
+            txtUpdBannerStatus.Text = res.Message;
+            txtUpdBannerStatus.Foreground = res.Success ? (res.UpdateAvailable ? brush(251, 191, 36) : brush(74, 222, 128)) : brush(252, 165, 165);
+            txtStatus.Text = res.Message;
         };
 
         btnDlUpdate.Click += delegate
         {
-            string selChan = rbChanDev.Checked ? "dev" : "stable";
+            string selChan = rbChanDev.IsChecked == true ? "dev" : "stable";
             UpdateDownloadResult dl = DownloadUpdatePackageCore(selChan, true, false, true);
-            MessageBox.Show(dl.Message, dl.Success ? "Update heruntergeladen" : "Update fehlgeschlagen", MessageBoxButtons.OK, dl.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
-            lblStatus.Text = "● " + dl.Message;
+            MessageBox.Show(win, dl.Message, dl.Success ? "Update heruntergeladen" : "Update fehlgeschlagen", MessageBoxButton.OK, dl.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            txtStatus.Text = dl.Message;
         };
 
         btnDlFull.Click += delegate
         {
-            string selChan = rbChanDev.Checked ? "dev" : "stable";
+            string selChan = rbChanDev.IsChecked == true ? "dev" : "stable";
             UpdateDownloadResult dl = DownloadUpdatePackageCore(selChan, true, true, true);
-            MessageBox.Show(dl.Message, dl.Success ? "Voll-Setup heruntergeladen" : "Download fehlgeschlagen", MessageBoxButtons.OK, dl.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
-            lblStatus.Text = "● " + dl.Message;
+            MessageBox.Show(win, dl.Message, dl.Success ? "Voll-Setup heruntergeladen" : "Download fehlgeschlagen", MessageBoxButton.OK, dl.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            txtStatus.Text = dl.Message;
         };
 
         btnRollback.Click += delegate
         {
-            DialogResult confirm = MessageBox.Show(
-                "Möchtest du den Update-Kanal auf 'Stable' umstellen und das neueste Stable-Release (update.sb) für den Rollback herunterladen?\r\n\r\nNach dem Download einfach in Streamer.bot: Import → Strg+V → Overwrite Existing.",
+            MessageBoxResult confirm = MessageBox.Show(
+                win,
+                "Möchtest du den Update-Kanal auf 'Stable' umstellen und das neueste Stable-Release (update.sb) für den Rollback herunterladen?\n\nNach dem Download in Streamer.bot: Import → Strg+V → Overwrite Existing.",
                 "Rollback auf Stable",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Question);
-            if (confirm != DialogResult.Yes) return;
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+            if (confirm != MessageBoxResult.Yes) return;
 
-            rbChanStable.Checked = true;
+            rbChanStable.IsChecked = true;
             working.UpdateChannel = "stable";
             SaveSettingsWithBackup(working, true);
+            applyChanBadge("stable");
 
             UpdateDownloadResult dl = DownloadUpdatePackageCore("stable", true, false, true);
-            MessageBox.Show(dl.Message, dl.Success ? "Stable Rollback bereit" : "Rollback fehlgeschlagen", MessageBoxButtons.OK, dl.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
-            lblUpdBanner.Text = $"Installiert: v{ScriptVersion}   |   Kanal: STABLE\r\nStatus: {dl.Message}";
-            lblStatus.Text = "● " + dl.Message;
+            MessageBox.Show(win, dl.Message, dl.Success ? "Stable Rollback bereit" : "Rollback fehlgeschlagen", MessageBoxButton.OK, dl.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            txtUpdBannerStatus.Text = dl.Message;
+            txtStatus.Text = dl.Message;
         };
 
         btnOpenUpdDir.Click += delegate { OpenDirectoryInExplorer(GetUpdateOutputDirectory()); };
 
-        cardUpdAct.Controls.Add(btnCheckNow);
-        cardUpdAct.Controls.Add(btnDlUpdate);
-        cardUpdAct.Controls.Add(btnDlFull);
-        cardUpdAct.Controls.Add(btnRollback);
-        cardUpdAct.Controls.Add(lblRollbackHint);
-        cardUpdAct.Controls.Add(btnOpenUpdDir);
-
-        tab4.Controls.Add(bannerUpd);
-        tab4.Controls.Add(cardUpdCfg);
-        tab4.Controls.Add(cardUpdAct);
-
-        // =====================================================================
-        // TAB 5: SYSTEM & STATUS
-        // =====================================================================
-        var cardSys = createCard("TIMER, DIAGNOSE & ABLAGE");
-        cardSys.SetBounds(14, 14, 450, 470);
-
-        var txtJoinTimer = new TextBox { Text = working.JoinTimerId, BackColor = bgInput, ForeColor = textPrimary, BorderStyle = BorderStyle.FixedSingle, Width = 220 };
-        var txtCdTimer = new TextBox { Text = working.CooldownTimerId, BackColor = bgInput, ForeColor = textPrimary, BorderStyle = BorderStyle.FixedSingle, Width = 220 };
-        var chkDebug = new CheckBox { Text = "Erweitertes Debug-Logging aktivieren (heistDebugApiErrors)", ForeColor = textPrimary, Checked = working.DebugApiErrors, AutoSize = true, Location = new Point(16, 188) };
-
-        addRow(cardSys, "Join-Timer GUID", "Standardmäßig automatisch vorbelegt", txtJoinTimer, 52);
-        addRow(cardSys, "Cooldown-Timer GUID", "Sperrzeit-Timer nach dem Heist", txtCdTimer, 116);
-        cardSys.Controls.Add(chkDebug);
-
-        var lblBackupInfo = new Label
-        {
-            Text = "💾 Einstellungen & Backups:\r\nsettings.json: plugins\\sbot_bankheist\\data\\settings.json\r\nBackups: plugins\\sbot_bankheist\\data\\backups\\ (letzte 10)",
-            BackColor = bgInput,
-            ForeColor = textMuted,
-            BorderStyle = BorderStyle.FixedSingle,
-            Padding = new Padding(10),
-            Location = new Point(16, 240),
-            Size = new Size(416, 86)
-        };
-        cardSys.Controls.Add(lblBackupInfo);
-
-        var btnOpenPluginDir = createBtn("📁 Plugin-Ordner öffnen", Color.FromArgb(44, 44, 58));
-        btnOpenPluginDir.SetBounds(16, 344, 200, 34);
+        // Tab 5 events
         btnOpenPluginDir.Click += delegate { OpenDirectoryInExplorer(GetPluginRootDirectory()); };
-
-        var btnMigrate = createBtn("📋 Migration aus v2.5.1", Color.FromArgb(44, 44, 58));
-        btnMigrate.SetBounds(232, 344, 200, 34);
         btnMigrate.Click += delegate
         {
             BankheistSettings mig = BuildSettingsFromLegacyState();
             SaveSettingsWithBackup(mig, true);
-            MessageBox.Show("Vorhandene v2.5.1-Werte wurden in settings.json übernommen. Bitte GUI neu öffnen, um die Werte zu sehen.", "Migration abgeschlossen", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            working = mig.Clone();
+            bindToUi(working);
+            txtStatus.Text = "v2.5.1-Migration abgeschlossen.";
+            MessageBox.Show(win, "Vorhandene v2.5.1-Werte wurden in settings.json übernommen.", "Migration abgeschlossen", MessageBoxButton.OK, MessageBoxImage.Information);
         };
-        cardSys.Controls.Add(btnOpenPluginDir);
-        cardSys.Controls.Add(btnMigrate);
-
-        var cardLive = createCard("LIVE-STATUS & NOTFALL-STEUERUNG");
-        cardLive.SetBounds(480, 14, 450, 470);
-
-        var lblLiveBox = new Label
-        {
-            Text = GetLiveStatusSummary(),
-            BackColor = bgInput,
-            ForeColor = textPrimary,
-            BorderStyle = BorderStyle.FixedSingle,
-            Padding = new Padding(12),
-            Location = new Point(16, 48),
-            Size = new Size(416, 84)
-        };
-        cardLive.Controls.Add(lblLiveBox);
-
-        var btnRefreshLive = createBtn("🔄 Live-Status aktualisieren", Color.FromArgb(44, 44, 58));
-        btnRefreshLive.SetBounds(16, 144, 416, 34);
-        btnRefreshLive.Click += delegate { lblLiveBox.Text = GetLiveStatusSummary(); };
-
-        var btnRunSetup = createBtn("⚙️ Setup / Timer-Intervalle synchronisieren", Color.FromArgb(44, 44, 58));
-        btnRunSetup.SetBounds(16, 192, 416, 36);
+        btnRefreshLive.Click += delegate { txtLiveBox.Text = GetLiveStatusSummary(); };
         btnRunSetup.Click += delegate
         {
-            ConfigureTimerInterval(txtJoinTimer.Text.Trim(), (int)numJoinTime.Value);
-            if ((int)numCooldown.Value > 0)
-                ConfigureTimerInterval(txtCdTimer.Text.Trim(), (int)numCooldown.Value);
-            lblStatus.Text = "● Timer-Intervalle synchronisiert.";
-            MessageBox.Show("Timer-Intervalle wurden in Streamer.bot aktualisiert.", "Setup", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            int jt = TryConvertToInt(txtJoinTime.Text, out int pJt) ? Math.Max(1, pJt) : 120;
+            int cd = TryConvertToInt(txtCooldown.Text, out int pCd) ? Math.Max(0, pCd) : 600;
+            ConfigureTimerInterval(txtJoinTimer.Text.Trim(), jt);
+            if (cd > 0) ConfigureTimerInterval(txtCdTimer.Text.Trim(), cd);
+            txtStatus.Text = "Timer-Intervalle synchronisiert.";
+            MessageBox.Show(win, "Timer-Intervalle wurden in Streamer.bot aktualisiert.", "Setup", MessageBoxButton.OK, MessageBoxImage.Information);
         };
-
-        var btnResetCd = createBtn("⏱️ Cooldown sofort zurücksetzen", Color.FromArgb(140, 88, 12));
-        btnResetCd.FlatAppearance.BorderColor = accentAmber;
-        btnResetCd.SetBounds(16, 242, 416, 36);
         btnResetCd.Click += delegate
         {
             ResetCooldownInternal(false);
-            lblLiveBox.Text = GetLiveStatusSummary();
-            lblStatus.Text = "● Cooldown wurde zurückgesetzt.";
+            txtLiveBox.Text = GetLiveStatusSummary();
+            txtStatus.Text = "Cooldown zurückgesetzt.";
         };
-
-        var btnAbortLobby = createBtn("🛑 Laufende Lobby abbrechen & Einsätze erstatten", Color.FromArgb(130, 32, 32));
-        btnAbortLobby.FlatAppearance.BorderColor = accentRed;
-        btnAbortLobby.SetBounds(16, 292, 416, 36);
         btnAbortLobby.Click += delegate
         {
             string res = AbortLobbyAndRefundInternal();
-            lblLiveBox.Text = GetLiveStatusSummary();
-            lblStatus.Text = "● " + res;
-            MessageBox.Show(res, "Lobby abgebrochen", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            txtLiveBox.Text = GetLiveStatusSummary();
+            txtStatus.Text = res;
+            MessageBox.Show(win, res, "Lobby abgebrochen", MessageBoxButton.OK, MessageBoxImage.Information);
         };
 
-        cardLive.Controls.Add(btnRefreshLive);
-        cardLive.Controls.Add(btnRunSetup);
-        cardLive.Controls.Add(btnResetCd);
-        cardLive.Controls.Add(btnAbortLobby);
-
-        tab5.Controls.Add(cardSys);
-        tab5.Controls.Add(cardLive);
-
-        // =====================================================================
-        // FOOTER BUTTON ACTIONS
-        // =====================================================================
-        btnCancel.Click += delegate { form.Close(); };
+        // Footer events
+        btnCancel.Click += delegate { win.Close(); };
 
         btnDefaults.Click += delegate
         {
-            DialogResult res = MessageBox.Show("Alle Einstellungen auf Standardwerte zurücksetzen? (Wird erst mit 'Speichern' übernommen)", "Standardwerte", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-            if (res != DialogResult.Yes) return;
-
-            BankheistSettings d = BankheistSettings.CreateDefaults();
-            numMinBet.Value = d.MinBet;
-            numMaxBet.Value = d.MaxBet;
-            numMinPart.Value = d.MinParticipants;
-            numMult.Value = (decimal)d.WinMultiplier;
-            numJoinTime.Value = d.JoinTime;
-            numCooldown.Value = d.Cooldown;
-            numChanceBc.Value = d.ChanceBroadcaster;
-            numChanceMod.Value = d.ChanceMod;
-            numChanceVip.Value = d.ChanceVip;
-            numChanceUser.Value = d.ChanceUser;
-            rbPtsSb.Checked = true;
-            txtWordPoints.Text = d.WordPoints;
-            numApiTimeout.Value = d.PointsApiTimeoutMs;
-            txtPtsVar.Text = d.PointsVariable;
-            numDefPts.Value = d.DefaultPoints;
-            txtSeChan.Text = "";
-            cmbLang.SelectedItem = d.Language;
-            working.CustomMessages.Clear();
-            rbChanDev.Checked = d.UpdateChannel == "dev";
-            rbChanStable.Checked = d.UpdateChannel == "stable";
-            chkAutoUpd.Checked = d.CheckForUpdates;
-            chkNotifyChat.Checked = d.UpdateNotifyChat;
-            txtJoinTimer.Text = d.JoinTimerId;
-            txtCdTimer.Text = d.CooldownTimerId;
-            chkDebug.Checked = d.DebugApiErrors;
-            lblStatus.Text = "● Standardwerte geladen — zum Übernehmen auf 'Speichern' klicken.";
+            if (MessageBox.Show(win, "Alle Einstellungen auf Standardwerte zurücksetzen? (Wird erst mit 'Speichern' übernommen)", "Standardwerte", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+                return;
+            working = BankheistSettings.CreateDefaults();
+            bindToUi(working);
+            txtStatus.Text = "Standardwerte geladen — zum Übernehmen auf 'Speichern' klicken.";
         };
 
         btnSave.Click += delegate
         {
-            if (numMaxBet.Value < numMinBet.Value)
-                numMaxBet.Value = numMinBet.Value;
+            if (!TryConvertToLong(txtMinBet.Text, out long minB) || minB < 1) minB = 50;
+            if (!TryConvertToLong(txtMaxBet.Text, out long maxB) || maxB < minB) maxB = Math.Max(minB, 2000);
+            if (!TryConvertToInt(txtMinPart.Text, out int minP) || minP < 1) minP = 1;
+            if (!TryConvertToDouble(txtMult.Text, out double mult) || mult <= 0) mult = 1.8;
+            if (!TryConvertToInt(txtJoinTime.Text, out int joinT) || joinT < 1) joinT = 120;
+            if (!TryConvertToInt(txtCooldown.Text, out int cd) || cd < 0) cd = 600;
+            if (!TryConvertToInt(txtApiTimeout.Text, out int apiT) || apiT < 1000) apiT = 7000;
+            if (!TryConvertToLong(txtDefPts.Text, out long defPts) || defPts < 0) defPts = 1000;
 
-            working.MinBet = (long)numMinBet.Value;
-            working.MaxBet = (long)numMaxBet.Value;
-            working.MinParticipants = (int)numMinPart.Value;
-            working.WinMultiplier = (double)numMult.Value;
-            working.JoinTime = (int)numJoinTime.Value;
-            working.Cooldown = (int)numCooldown.Value;
+            working.MinBet = minB;
+            working.MaxBet = maxB;
+            working.MinParticipants = minP;
+            working.WinMultiplier = mult;
+            working.JoinTime = joinT;
+            working.Cooldown = cd;
+            working.ChanceBroadcaster = (int)sldBc.Value;
+            working.ChanceMod = (int)sldMod.Value;
+            working.ChanceVip = (int)sldVip.Value;
+            working.ChanceUser = (int)sldUser.Value;
 
-            working.ChanceBroadcaster = (int)numChanceBc.Value;
-            working.ChanceMod = (int)numChanceMod.Value;
-            working.ChanceVip = (int)numChanceVip.Value;
-            working.ChanceUser = (int)numChanceUser.Value;
-
-            working.PointsSystem = rbPtsSe.Checked ? "streamelements" : "streamerbot";
+            working.PointsSystem = rbPtsSe.IsChecked == true ? "streamelements" : "streamerbot";
             working.WordPoints = (txtWordPoints.Text ?? "").Trim();
-            working.PointsApiTimeoutMs = (int)numApiTimeout.Value;
+            working.PointsApiTimeoutMs = apiT;
             working.PointsVariable = string.IsNullOrWhiteSpace(txtPtsVar.Text) ? "points" : txtPtsVar.Text.Trim();
-            working.DefaultPoints = (long)numDefPts.Value;
+            working.DefaultPoints = defPts;
             working.StreamElementsChannelId = (txtSeChan.Text ?? "").Trim();
 
             working.Language = cmbLang.SelectedItem != null ? cmbLang.SelectedItem.ToString() : "de";
-            working.UpdateChannel = rbChanDev.Checked ? "dev" : "stable";
-            working.CheckForUpdates = chkAutoUpd.Checked;
-            working.UpdateNotifyChat = chkNotifyChat.Checked;
+            working.UpdateChannel = rbChanDev.IsChecked == true ? "dev" : "stable";
+            working.CheckForUpdates = chkAutoUpd.IsChecked == true;
+            working.UpdateNotifyChat = chkNotifyChat.IsChecked == true;
 
             working.JoinTimerId = (txtJoinTimer.Text ?? "").Trim();
             working.CooldownTimerId = (txtCdTimer.Text ?? "").Trim();
-            working.DebugApiErrors = chkDebug.Checked;
+            working.DebugApiErrors = chkDebug.IsChecked == true;
 
             // Save JWT strictly in separate local file (never in settings.json)
-            SaveStreamElementsJwt(txtSeJwt.Text);
+            SaveStreamElementsJwt(getCurrentJwt());
 
-            bool ok = SaveSettingsWithBackup(working, true);
-            if (ok)
+            if (SaveSettingsWithBackup(working, true))
             {
                 ConfigureTimerInterval(working.JoinTimerId, working.JoinTime);
-                if (working.Cooldown > 0)
-                    ConfigureTimerInterval(working.CooldownTimerId, working.Cooldown);
+                if (working.Cooldown > 0) ConfigureTimerInterval(working.CooldownTimerId, working.Cooldown);
 
-                lblChanBadge.Text = "CHANNEL: " + working.UpdateChannel.ToUpperInvariant();
-                lblChanBadge.ForeColor = working.UpdateChannel == "dev" ? Color.FromArgb(251, 191, 36) : Color.FromArgb(74, 222, 128);
-                lblChanBadge.BackColor = working.UpdateChannel == "dev" ? accentAmberBg : Color.FromArgb(22, 54, 36);
-                form.Text = $"Bankheist Settings — v{ScriptVersion} ({working.UpdateChannel.ToUpperInvariant()})";
-                lblStatus.Text = "● Gespeichert (+ Backup erstellt)  •  " + DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+                applyChanBadge(working.UpdateChannel);
+                win.Title = $"Bankheist Settings — v{ScriptVersion} ({working.UpdateChannel.ToUpperInvariant()})";
+                txtUpdBannerVer.Text = $"v{ScriptVersion} ({working.UpdateChannel.ToUpperInvariant()})";
+                txtStatus.Text = "Gespeichert (+ Backup erstellt)  •  " + DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
             }
             else
             {
-                MessageBox.Show("Fehler beim Speichern von settings.json. Details im Streamer.bot-Log.", "Speicherfehler", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(win, "Fehler beim Speichern von settings.json. Details im Streamer.bot-Log.", "Speicherfehler", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         };
 
-        // WinForms Dock order: Fill first, then inner Top (navBar), outer Top (header), Bottom (footer)
-        form.Controls.Add(contentHost);
-        form.Controls.Add(navBar);
-        form.Controls.Add(header);
-        form.Controls.Add(footer);
-        return form;
+        return win;
     }
 }
