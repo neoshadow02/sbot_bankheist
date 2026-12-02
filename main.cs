@@ -2097,18 +2097,6 @@ public class CPHInline
         GetConfigString("heistUpdateNotifyChat", "true");
         CPH.SetGlobalVar(VarScriptVersion, ScriptVersion, true);
 
-        foreach (string key in MessageKeys)
-        {
-            string existingVal = GetOptionalConfigString(key);
-            if (string.IsNullOrEmpty(existingVal))
-            {
-                string fallbackLang = (lang == "custom") ? "de" : lang;
-                string defaultText = GetBuiltInMessage(key, fallbackLang);
-                if (!string.IsNullOrEmpty(defaultText))
-                    CPH.SetGlobalVar(key, defaultText, true);
-            }
-        }
-
         ClearLobbyState();
         lock (StateLock)
         {
@@ -4027,11 +4015,28 @@ public class CPHInline
 
         for (int i = 0; i < MessageKeys.Length; i++)
         {
-            if (!string.IsNullOrEmpty(GetArgString(MessageKeys[i])) ||
-                !string.IsNullOrEmpty(GetGlobalStringRaw(MessageKeys[i])))
-            {
+            string key = MessageKeys[i];
+            if (!string.IsNullOrEmpty(GetArgString(key)))
                 return true;
-            }
+
+            string globalMsg = GetGlobalStringRaw(key);
+            if (!string.IsNullOrEmpty(globalMsg) && !IsBuiltInDefaultMessage(key, globalMsg))
+                return true;
+        }
+
+        return false;
+    }
+
+    private bool IsBuiltInDefaultMessage(string key, string value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return true;
+
+        string[] langs = new string[] { "de", "en", "fr", "es", "it", "pt", "pl", "nl" };
+        for (int i = 0; i < langs.Length; i++)
+        {
+            if (string.Equals(value, GetBuiltInMessage(key, langs[i]), StringComparison.Ordinal))
+                return true;
         }
 
         return false;
