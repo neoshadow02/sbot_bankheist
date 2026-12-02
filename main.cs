@@ -5031,7 +5031,7 @@ public class CPHInline
 
       <!-- TAB 4: UPDATE & KANAL -->
       <DockPanel x:Name=""TabPanel3"" Visibility=""Collapsed"">
-        <Border DockPanel.Dock=""Top"" CornerRadius=""8"" BorderBrush=""#3E3654"" BorderThickness=""1"" Padding=""16,12"" Margin=""0,0,0,14"">
+        <Border x:Name=""BdUpdBanner"" DockPanel.Dock=""Top"" CornerRadius=""8"" BorderBrush=""#3E3654"" BorderThickness=""1.5"" Padding=""16,12"" Margin=""0,0,0,14"">
           <Border.Background>
             <LinearGradientBrush StartPoint=""0,0"" EndPoint=""1,0"">
               <GradientStop Color=""#2A213C"" Offset=""0""/>
@@ -5314,6 +5314,7 @@ public class CPHInline
         var txtMsgPreview = (TextBlock)win.FindName("TxtMsgPreview");
 
         // Tab 4 controls
+        var bdUpdBanner = (Border)win.FindName("BdUpdBanner");
         var txtUpdBannerVer = (TextBlock)win.FindName("TxtUpdBannerVer");
         var txtUpdBannerStatus = (TextBlock)win.FindName("TxtUpdBannerStatus");
         var rbChanStable = (RadioButton)win.FindName("RbChanStable");
@@ -5616,6 +5617,33 @@ public class CPHInline
         if (listMsgs.Items.Count > 0) listMsgs.SelectedIndex = 0;
 
         // Tab 4 events
+        Action<string> styleUpdateBanner = delegate(string state)
+        {
+            if (state == "ok")
+            {
+                bdUpdBanner.Background = brush(20, 43, 32);
+                bdUpdBanner.BorderBrush = brush(34, 197, 94);
+                txtUpdBannerVer.Foreground = brush(74, 222, 128);
+            }
+            else if (state == "outdated")
+            {
+                bdUpdBanner.Background = brush(46, 22, 27);
+                bdUpdBanner.BorderBrush = brush(239, 68, 68);
+                txtUpdBannerVer.Foreground = brush(248, 113, 113);
+            }
+            else
+            {
+                bdUpdBanner.Background = brush(23, 23, 30);
+                bdUpdBanner.BorderBrush = brush(62, 62, 84);
+                txtUpdBannerVer.Foreground = brush(196, 155, 255);
+            }
+        };
+        string storedUpdAvail = GetGlobalStringRaw(VarUpdateAvailable);
+        if (string.Equals(storedUpdAvail, "true", StringComparison.OrdinalIgnoreCase))
+            styleUpdateBanner("outdated");
+        else if (string.Equals(storedUpdAvail, "false", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(GetGlobalStringRaw(VarLastUpdateCheckIso)))
+            styleUpdateBanner("ok");
+
         btnCheckNow.Click += delegate
         {
             string selChan = rbChanDev.IsChecked == true ? "dev" : "stable";
