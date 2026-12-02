@@ -4026,6 +4026,7 @@ public class CPHInline
     private string GetLiveStatusSummary()
     {
         bool isLobbyActive = CPH.GetGlobalVar<bool>(VarHeistActive, false);
+        int joinTimeSec = Math.Max(1, GetConfigInt("heistJoinTime", 120));
         int cooldownSec = Math.Max(0, GetConfigInt("heistCooldown", 600));
         string pointsWord = Msg("heistWordPoints", GetStoredLanguageFast());
 
@@ -4035,13 +4036,22 @@ public class CPHInline
             long totalBet = 0;
             foreach (var p in participants.Values)
                 if (p != null) totalBet = SafeAdd(totalBet, p.Bet);
-            return $"Zustand: AKTIVE LOBBY\r\nTeilnehmer: {participants.Count} Spieler  •  Gesamtpott: {totalBet} {pointsWord}";
+
+            int remainingSec = joinTimeSec;
+            string rawIsoTime = CPH.GetGlobalVar<string>(VarStartTimeIso, false);
+            if (TryParseIsoUtc(rawIsoTime, out DateTime startTimeUtc))
+            {
+                int elapsed = (int)(GetUtcNow() - startTimeUtc).TotalSeconds;
+                remainingSec = Math.Max(0, joinTimeSec - elapsed);
+            }
+
+            return $"Zustand: AKTIVE LOBBY (Restzeit: {remainingSec}s)\nTeilnehmer: {participants.Count} Spieler  •  Gesamtpott: {totalBet} {pointsWord}";
         }
 
         if (TryGetRemainingCooldown(cooldownSec, out int remaining))
-            return $"Zustand: COOLDOWN AKTIV\r\nVerbleibende Sperrzeit: {remaining} Sekunden";
+            return $"Zustand: COOLDOWN AKTIV\nVerbleibende Sperrzeit: {remaining} Sekunden";
 
-        return $"Zustand: BEREIT (Keine aktive Lobby)\r\nTeilnehmer: 0 Spieler  •  Cooldown: Inaktiv";
+        return $"Zustand: BEREIT (Keine aktive Lobby)\nTeilnehmer: 0 Spieler  •  Cooldown: Inaktiv";
     }
 
     private void OpenDirectoryInExplorer(string dirPath)
@@ -4882,14 +4892,19 @@ public class CPHInline
         <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
           <DockPanel LastChildFill=""False"">
             <StackPanel DockPanel.Dock=""Top"">
-              <TextBlock Text=""📡 LIVE-STATUS &amp; NOTFALL-STEUERUNG"" Style=""{StaticResource CardTitleStyle}""/>
+              <DockPanel Margin=""0,0,0,8"">
+                <TextBlock Text=""📡 LIVE-STATUS &amp; NOTFALL-STEUERUNG"" Foreground=""#D7C2FF"" FontWeight=""Bold"" FontSize=""12.5"" VerticalAlignment=""Center""/>
+                <StackPanel DockPanel.Dock=""Right"" Orientation=""Horizontal"" HorizontalAlignment=""Right"" VerticalAlignment=""Center"">
+                  <Ellipse Width=""7"" Height=""7"" Fill=""#22C55E"" Margin=""0,0,5,0""/>
+                  <TextBlock Text=""LIVE (1s)"" Foreground=""#4ADE80"" FontSize=""11"" FontWeight=""Bold""/>
+                </StackPanel>
+              </DockPanel>
               <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
 
-              <Border Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"" Margin=""0,0,0,12"">
+              <Border Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"" Margin=""0,0,0,14"">
                 <TextBlock x:Name=""TxtLiveBox"" Foreground=""#E8E8F4"" FontSize=""12.5"" TextWrapping=""Wrap"" LineHeight=""20""/>
               </Border>
 
-              <Button x:Name=""BtnRefreshLive"" Content=""🔄 Live-Status aktualisieren"" Style=""{StaticResource DarkButton}"" Margin=""0,0,0,9""/>
               <Button x:Name=""BtnRunSetup"" Content=""⚙️ Setup / Timer-Intervalle synchronisieren"" Style=""{StaticResource DarkButton}"" Margin=""0,0,0,9""/>
               <Button x:Name=""BtnResetCd"" Content=""⏱️ Cooldown sofort zurücksetzen"" Style=""{StaticResource AmberButton}"" Margin=""0,0,0,9""/>
               <Button x:Name=""BtnAbortLobby"" Content=""🛑 Laufende Lobby abbrechen &amp; Einsätze erstatten"" Style=""{StaticResource DangerButton}""/>
@@ -5036,7 +5051,6 @@ public class CPHInline
         var btnOpenPluginDir = (Button)win.FindName("BtnOpenPluginDir");
         var btnMigrate = (Button)win.FindName("BtnMigrate");
         var txtLiveBox = (TextBlock)win.FindName("TxtLiveBox");
-        var btnRefreshLive = (Button)win.FindName("BtnRefreshLive");
         var btnRunSetup = (Button)win.FindName("BtnRunSetup");
         var btnResetCd = (Button)win.FindName("BtnResetCd");
         var btnAbortLobby = (Button)win.FindName("BtnAbortLobby");
@@ -5236,6 +5250,7 @@ public class CPHInline
                 .Replace("%players%", "3")
                 .Replace("%latestVersion%", "3.0.0")
                 .Replace("%currentVersion%", ScriptVersion)
+                .Replace("%pointsWord%", string.IsNullOrWhiteSpace(txtWordPoints.Text) ? "Punkte" : txtWordPoints.Text.Trim())
                 .Replace("%filePath%", ".\\Streamerbot\\plugins\\sbot_bankheist\\updates\\3.0.0\\update.sb");
             txtMsgPreview.Text = "💬 Live-Chat-Vorschau:\nBot: " + preview;
         };
@@ -5347,7 +5362,18 @@ public class CPHInline
             txtStatus.Text = "v2.5.1-Migration abgeschlossen.";
             MessageBox.Show(win, "Vorhandene v2.5.1-Werte wurden in settings.json übernommen.", "Migration abgeschlossen", MessageBoxButton.OK, MessageBoxImage.Information);
         };
-        btnRefreshLive.Click += delegate { txtLiveBox.Text = GetLiveStatusSummary(); };
+        var liveTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        liveTimer.Tick += delegate
+        {
+            try
+            {
+                if (tabPanels[4].Visibility == Visibility.Visible)
+                    txtLiveBox.Text = GetLiveStatusSummary();
+            }
+            catch { }
+        };
+        win.Closed += delegate { liveTimer.Stop(); };
+        liveTimer.Start();
         btnRunSetup.Click += delegate
         {
             int jt = TryConvertToInt(txtJoinTime.Text, out int pJt) ? Math.Max(1, pJt) : 120;
