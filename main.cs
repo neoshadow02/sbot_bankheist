@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -4060,12 +4061,28 @@ public class CPHInline
     // =========================================================================
     // NATIVE DARK-MODE SETTINGS GUI (WINFORMS ON STA THREAD)
     // =========================================================================
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    private void TryEnableDarkTitleBar(IntPtr handle)
+    {
+        try
+        {
+            if (handle == IntPtr.Zero) return;
+            int useDark = 1;
+            // Windows 10 20H1+ & Windows 11 (attr 20), fallback Windows 10 1809-1909 (attr 19)
+            if (DwmSetWindowAttribute(handle, 20, ref useDark, sizeof(int)) != 0)
+                DwmSetWindowAttribute(handle, 19, ref useDark, sizeof(int));
+        }
+        catch { }
+    }
+
     private void RunSettingsGuiThread()
     {
         try
         {
             Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
+            try { Application.SetCompatibleTextRenderingDefault(false); } catch { }
 
             Form form = BuildSettingsForm();
             lock (UiLock)
@@ -4095,11 +4112,15 @@ public class CPHInline
         // Unified Streamer.bot Dark Mode Palette
         Color bgWindow = Color.FromArgb(28, 28, 35);
         Color bgBar = Color.FromArgb(22, 22, 28);
+        Color bgNav = Color.FromArgb(25, 25, 32);
         Color bgCard = Color.FromArgb(35, 35, 45);
         Color bgInput = Color.FromArgb(23, 23, 30);
-        Color borderCol = Color.FromArgb(58, 58, 76);
+        Color borderSubtle = Color.FromArgb(50, 50, 66);
+        Color borderCol = Color.FromArgb(62, 62, 82);
         Color accentPurple = Color.FromArgb(145, 70, 255);
+        Color accentPurpleBg = Color.FromArgb(46, 34, 72);
         Color accentAmber = Color.FromArgb(245, 158, 11);
+        Color accentAmberBg = Color.FromArgb(64, 48, 22);
         Color accentRed = Color.FromArgb(239, 68, 68);
         Color textPrimary = Color.FromArgb(240, 240, 248);
         Color textMuted = Color.FromArgb(154, 154, 176);
@@ -4108,6 +4129,7 @@ public class CPHInline
         Font fontBold = new Font("Segoe UI", 9.5f, FontStyle.Bold);
         Font fontTitle = new Font("Segoe UI", 11f, FontStyle.Bold);
         Font fontSmall = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+        Font fontBadge = new Font("Segoe UI", 8f, FontStyle.Bold);
 
         BankheistSettings working = GetLoadedSettings().Clone();
         string workingJwt = GetStreamElementsJwt();
@@ -4115,13 +4137,14 @@ public class CPHInline
         var form = new Form
         {
             Text = $"Bankheist Settings — v{ScriptVersion} ({working.UpdateChannel.ToUpperInvariant()})",
-            Size = new Size(980, 660),
-            MinimumSize = new Size(920, 620),
+            Size = new Size(980, 680),
+            MinimumSize = new Size(960, 650),
             StartPosition = FormStartPosition.CenterScreen,
             BackColor = bgWindow,
             ForeColor = textPrimary,
             Font = fontBase
         };
+        form.HandleCreated += delegate { TryEnableDarkTitleBar(form.Handle); };
 
         // Helper factories
         Func<string, Panel> createCard = delegate(string title)
@@ -4130,11 +4153,20 @@ public class CPHInline
             {
                 BackColor = bgCard,
                 Padding = new Padding(14),
-                BorderStyle = BorderStyle.FixedSingle
+                BorderStyle = BorderStyle.None
+            };
+            card.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                using (var pen = new Pen(borderSubtle, 1))
+                {
+                    e.Graphics.DrawRectangle(pen, 0, 0, card.Width - 1, card.Height - 1);
+                    e.Graphics.DrawLine(pen, 14, 34, card.Width - 15, 34);
+                }
             };
             var lbl = new Label
             {
                 Text = title,
+                UseMnemonic = false,
                 ForeColor = Color.FromArgb(215, 194, 255),
                 Font = fontBold,
                 AutoSize = true,
@@ -4149,6 +4181,7 @@ public class CPHInline
             var btn = new Button
             {
                 Text = text,
+                UseMnemonic = false,
                 BackColor = back,
                 ForeColor = Color.White,
                 FlatStyle = FlatStyle.Flat,
@@ -4180,60 +4213,166 @@ public class CPHInline
             return num;
         };
 
-        // Header
-        var header = new Panel { Dock = DockStyle.Top, Height = 46, BackColor = bgBar, Padding = new Padding(16, 10, 16, 8) };
+        // Header with modern pill badges
+        var header = new Panel { Dock = DockStyle.Top, Height = 48, BackColor = bgBar };
+        header.Paint += delegate(object sender, PaintEventArgs e)
+        {
+            using (var pen = new Pen(borderSubtle, 1))
+                e.Graphics.DrawLine(pen, 0, header.Height - 1, header.Width, header.Height - 1);
+        };
         var lblHeader = new Label
         {
-            Text = $"💰 Bankheist Settings   |   v{ScriptVersion}   |   Kanal: {working.UpdateChannel.ToUpperInvariant()}",
+            Text = "💰 Bankheist Settings",
+            UseMnemonic = false,
             Font = fontTitle,
             ForeColor = textPrimary,
             AutoSize = true,
-            Location = new Point(16, 12)
+            Location = new Point(16, 13)
+        };
+        var lblVerBadge = new Label
+        {
+            Text = "v" + ScriptVersion,
+            UseMnemonic = false,
+            Font = fontBadge,
+            ForeColor = Color.FromArgb(204, 168, 255),
+            BackColor = accentPurpleBg,
+            Padding = new Padding(6, 3, 6, 3),
+            AutoSize = true,
+            Location = new Point(195, 14)
+        };
+        var lblChanBadge = new Label
+        {
+            Text = "CHANNEL: " + working.UpdateChannel.ToUpperInvariant(),
+            UseMnemonic = false,
+            Font = fontBadge,
+            ForeColor = working.UpdateChannel == "dev" ? Color.FromArgb(251, 191, 36) : Color.FromArgb(74, 222, 128),
+            BackColor = working.UpdateChannel == "dev" ? accentAmberBg : Color.FromArgb(22, 54, 36),
+            Padding = new Padding(6, 3, 6, 3),
+            AutoSize = true,
+            Location = new Point(282, 14)
         };
         header.Controls.Add(lblHeader);
+        header.Controls.Add(lblVerBadge);
+        header.Controls.Add(lblChanBadge);
 
-        // Footer
-        var footer = new Panel { Dock = DockStyle.Bottom, Height = 54, BackColor = bgBar, Padding = new Padding(16, 10, 16, 10) };
+        // Custom Dark Navigation Tab Bar (replaces white WinForms TabControl!)
+        var navBar = new Panel { Dock = DockStyle.Top, Height = 42, BackColor = bgNav };
+        navBar.Paint += delegate(object sender, PaintEventArgs e)
+        {
+            using (var pen = new Pen(borderSubtle, 1))
+                e.Graphics.DrawLine(pen, 0, navBar.Height - 1, navBar.Width, navBar.Height - 1);
+        };
+        var navAccentLine = new Panel { Height = 3, BackColor = accentPurple, Top = 39 };
+        navBar.Controls.Add(navAccentLine);
+
+        // Footer with FlowLayoutPanel so Save/Cancel/Defaults are ALWAYS visible on right
+        var footer = new Panel { Dock = DockStyle.Bottom, Height = 54, BackColor = bgBar };
+        footer.Paint += delegate(object sender, PaintEventArgs e)
+        {
+            using (var pen = new Pen(borderSubtle, 1))
+                e.Graphics.DrawLine(pen, 0, 0, footer.Width, 0);
+        };
         var lblStatus = new Label
         {
             Text = "● Bereit  •  " + FormatChatSafePath(GetSettingsFilePath(), false),
+            UseMnemonic = false,
             ForeColor = textMuted,
             Font = fontSmall,
             AutoSize = true,
-            Location = new Point(16, 18)
+            Location = new Point(16, 19)
+        };
+
+        var footerBtns = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Right,
+            FlowDirection = FlowDirection.RightToLeft,
+            WrapContents = false,
+            AutoSize = true,
+            BackColor = bgBar,
+            Padding = new Padding(0, 10, 14, 0)
         };
         var btnSave = createBtn("💾 Speichern", accentPurple);
-        btnSave.Width = 125;
-        btnSave.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        btnSave.Location = new Point(form.ClientSize.Width - 145, 11);
+        btnSave.Width = 130;
+        btnSave.Margin = new Padding(8, 0, 0, 0);
 
         var btnCancel = createBtn("Abbrechen", Color.FromArgb(44, 44, 58));
         btnCancel.Width = 105;
-        btnCancel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        btnCancel.Location = new Point(form.ClientSize.Width - 260, 11);
+        btnCancel.Margin = new Padding(8, 0, 0, 0);
 
         var btnDefaults = createBtn("Standardwerte", Color.FromArgb(44, 44, 58));
-        btnDefaults.Width = 120;
-        btnDefaults.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        btnDefaults.Location = new Point(form.ClientSize.Width - 390, 11);
+        btnDefaults.Width = 125;
+        btnDefaults.Margin = new Padding(8, 0, 0, 0);
 
+        footerBtns.Controls.Add(btnSave);
+        footerBtns.Controls.Add(btnCancel);
+        footerBtns.Controls.Add(btnDefaults);
         footer.Controls.Add(lblStatus);
-        footer.Controls.Add(btnDefaults);
-        footer.Controls.Add(btnCancel);
-        footer.Controls.Add(btnSave);
+        footer.Controls.Add(footerBtns);
 
-        // TabControl
-        var tabs = new TabControl { Dock = DockStyle.Fill, Font = fontBase };
-        var tab1 = new TabPage("1. Gameplay & Rollen") { BackColor = bgWindow, Padding = new Padding(14) };
-        var tab2 = new TabPage("2. Punktesystem") { BackColor = bgWindow, Padding = new Padding(14) };
-        var tab3 = new TabPage("3. Sprache & Texte") { BackColor = bgWindow, Padding = new Padding(14) };
-        var tab4 = new TabPage("4. Update & Kanal") { BackColor = bgWindow, Padding = new Padding(14) };
-        var tab5 = new TabPage("5. System & Status") { BackColor = bgWindow, Padding = new Padding(14) };
-        tabs.TabPages.Add(tab1);
-        tabs.TabPages.Add(tab2);
-        tabs.TabPages.Add(tab3);
-        tabs.TabPages.Add(tab4);
-        tabs.TabPages.Add(tab5);
+        // Content Host & 5 Dark Tab Panels
+        var contentHost = new Panel { Dock = DockStyle.Fill, BackColor = bgWindow };
+        var tab1 = new Panel { Dock = DockStyle.Fill, BackColor = bgWindow, Visible = true };
+        var tab2 = new Panel { Dock = DockStyle.Fill, BackColor = bgWindow, Visible = false };
+        var tab3 = new Panel { Dock = DockStyle.Fill, BackColor = bgWindow, Visible = false };
+        var tab4 = new Panel { Dock = DockStyle.Fill, BackColor = bgWindow, Visible = false };
+        var tab5 = new Panel { Dock = DockStyle.Fill, BackColor = bgWindow, Visible = false };
+        Panel[] tabPanels = new Panel[] { tab1, tab2, tab3, tab4, tab5 };
+        foreach (var tp in tabPanels) contentHost.Controls.Add(tp);
+
+        string[] navTitles = new string[]
+        {
+            "1. Gameplay & Rollen",
+            "2. Punktesystem",
+            "3. Sprache & Texte",
+            "4. Update & Kanal",
+            "5. System & Status"
+        };
+        var navButtons = new Button[navTitles.Length];
+        int navX = 12;
+        Action<int> selectTab = delegate(int activeIdx)
+        {
+            for (int i = 0; i < tabPanels.Length; i++)
+            {
+                bool isActive = (i == activeIdx);
+                tabPanels[i].Visible = isActive;
+                if (navButtons[i] != null)
+                {
+                    navButtons[i].ForeColor = isActive ? Color.White : textMuted;
+                    navButtons[i].BackColor = isActive ? Color.FromArgb(36, 32, 52) : bgNav;
+                    navButtons[i].Font = isActive ? fontBold : fontBase;
+                }
+            }
+            if (navButtons[activeIdx] != null)
+            {
+                navAccentLine.Left = navButtons[activeIdx].Left;
+                navAccentLine.Width = navButtons[activeIdx].Width;
+                navAccentLine.BringToFront();
+            }
+        };
+
+        for (int i = 0; i < navTitles.Length; i++)
+        {
+            int tabIdx = i;
+            int btnWidth = (i == 0) ? 168 : (i == 2 ? 156 : 148);
+            var nb = new Button
+            {
+                Text = navTitles[i],
+                UseMnemonic = false,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = bgNav,
+                ForeColor = textMuted,
+                Font = fontBase,
+                Cursor = Cursors.Hand,
+                Location = new Point(navX, 0),
+                Size = new Size(btnWidth, 39)
+            };
+            nb.FlatAppearance.BorderSize = 0;
+            nb.Click += delegate { selectTab(tabIdx); };
+            navButtons[i] = nb;
+            navBar.Controls.Add(nb);
+            navX += btnWidth + 4;
+        }
+        selectTab(0);
 
         // =====================================================================
         // TAB 1: GAMEPLAY & ROLLEN
@@ -4262,8 +4401,8 @@ public class CPHInline
 
         Action<Panel, string, string, Control, int> addRow = delegate(Panel p, string lblText, string hint, Control ctrl, int y)
         {
-            p.Controls.Add(new Label { Text = lblText, ForeColor = textPrimary, Location = new Point(16, y), AutoSize = true });
-            p.Controls.Add(new Label { Text = hint, ForeColor = textMuted, Font = fontSmall, Location = new Point(16, y + 18), AutoSize = true });
+            p.Controls.Add(new Label { Text = lblText, UseMnemonic = false, ForeColor = textPrimary, Location = new Point(16, y), AutoSize = true });
+            p.Controls.Add(new Label { Text = hint, UseMnemonic = false, ForeColor = textMuted, Font = fontSmall, Location = new Point(16, y + 18), AutoSize = true });
             ctrl.Location = new Point(p.Width - ctrl.Width - 18, y + 4);
             p.Controls.Add(ctrl);
         };
@@ -4894,7 +5033,10 @@ public class CPHInline
                 if (working.Cooldown > 0)
                     ConfigureTimerInterval(working.CooldownTimerId, working.Cooldown);
 
-                lblHeader.Text = $"💰 Bankheist Settings   |   v{ScriptVersion}   |   Kanal: {working.UpdateChannel.ToUpperInvariant()}";
+                lblChanBadge.Text = "CHANNEL: " + working.UpdateChannel.ToUpperInvariant();
+                lblChanBadge.ForeColor = working.UpdateChannel == "dev" ? Color.FromArgb(251, 191, 36) : Color.FromArgb(74, 222, 128);
+                lblChanBadge.BackColor = working.UpdateChannel == "dev" ? accentAmberBg : Color.FromArgb(22, 54, 36);
+                form.Text = $"Bankheist Settings — v{ScriptVersion} ({working.UpdateChannel.ToUpperInvariant()})";
                 lblStatus.Text = "● Gespeichert (+ Backup erstellt)  •  " + DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
             }
             else
@@ -4903,7 +5045,9 @@ public class CPHInline
             }
         };
 
-        form.Controls.Add(tabs);
+        // WinForms Dock order: Fill first, then inner Top (navBar), outer Top (header), Bottom (footer)
+        form.Controls.Add(contentHost);
+        form.Controls.Add(navBar);
         form.Controls.Add(header);
         form.Controls.Add(footer);
         return form;
