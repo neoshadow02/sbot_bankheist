@@ -5030,80 +5030,61 @@ public class CPHInline
       </DockPanel>
 
       <!-- TAB 4: UPDATE & KANAL -->
-      <DockPanel x:Name=""TabPanel3"" Visibility=""Collapsed"">
-        <Border x:Name=""BdUpdBanner"" DockPanel.Dock=""Top"" CornerRadius=""8"" BorderBrush=""#3E3654"" BorderThickness=""1.5"" Padding=""16,12"" Margin=""0,0,0,14"">
-          <Border.Background>
-            <LinearGradientBrush StartPoint=""0,0"" EndPoint=""1,0"">
-              <GradientStop Color=""#2A213C"" Offset=""0""/>
-              <GradientStop Color=""#2E261B"" Offset=""1""/>
-            </LinearGradientBrush>
-          </Border.Background>
-          <Grid>
-            <StackPanel>
-              <TextBlock Text=""Installierte Version &amp; Aktiver Kanal"" Foreground=""#A8A8C0"" FontSize=""11.5""/>
-              <TextBlock x:Name=""TxtUpdBannerVer"" Text=""v3.0.0-dev"" FontSize=""17"" FontWeight=""Bold"" Margin=""0,2,0,0""/>
-            </StackPanel>
-            <StackPanel HorizontalAlignment=""Right"" VerticalAlignment=""Center"">
-              <TextBlock Text=""GitHub Status (neoshadow02/sbot_bankheist)"" Foreground=""#A8A8C0"" FontSize=""11.5"" HorizontalAlignment=""Right""/>
-              <TextBlock x:Name=""TxtUpdBannerStatus"" Text=""Noch nicht geprüft"" Foreground=""#FBBF24"" FontSize=""13"" FontWeight=""SemiBold"" HorizontalAlignment=""Right"" Margin=""0,2,0,0""/>
-            </StackPanel>
-          </Grid>
+      <Grid x:Name=""TabPanel3"" Visibility=""Collapsed"">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width=""*""/>
+          <ColumnDefinition Width=""16""/>
+          <ColumnDefinition Width=""*""/>
+        </Grid.ColumnDefinitions>
+
+        <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"">
+          <StackPanel>
+            <TextBlock Text=""📡 UPDATE-KANAL &amp; AUTOMATIK"" Style=""{StaticResource CardTitleStyle}""/>
+            <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+            <Border x:Name=""BdChanStable"" Background=""#17171E"" BorderBrush=""#323242"" BorderThickness=""1.5"" CornerRadius=""6"" Padding=""12,10"" Margin=""0,0,0,10"">
+              <StackPanel>
+                <RadioButton x:Name=""RbChanStable"" GroupName=""UpdChan"" Content=""📦 Stable (GitHub-Releases)"" Style=""{StaticResource DarkRadio}""/>
+                <TextBlock Text=""Stabile Releases von main."" Style=""{StaticResource HintStyle}"" Margin=""24,4,0,0""/>
+              </StackPanel>
+            </Border>
+
+            <Border x:Name=""BdChanDev"" Background=""#17171E"" BorderBrush=""#9146FF"" BorderThickness=""1.5"" CornerRadius=""6"" Padding=""12,10"" Margin=""0,0,0,14"">
+              <StackPanel>
+                <RadioButton x:Name=""RbChanDev"" GroupName=""UpdChan"" Content=""🧪 Dev / Beta (dev-Branch)"" Style=""{StaticResource DarkRadio}""/>
+                <TextBlock Text=""Neueste Builds direkt vom dev-Branch."" Style=""{StaticResource HintStyle}"" Margin=""24,4,0,0""/>
+              </StackPanel>
+            </Border>
+
+            <CheckBox x:Name=""ChkAutoUpd"" Content=""Automatisch auf Updates prüfen (alle 24h)"" Style=""{StaticResource DarkCheckBox}"" Margin=""0,0,0,10""/>
+            <CheckBox x:Name=""ChkNotifyChat"" Content=""Bei neuem Update im Twitch-Chat benachrichtigen"" Style=""{StaticResource DarkCheckBox}""/>
+          </StackPanel>
         </Border>
 
-        <Grid>
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width=""*""/>
-            <ColumnDefinition Width=""16""/>
-            <ColumnDefinition Width=""*""/>
-          </Grid.ColumnDefinitions>
-
-          <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"">
-            <StackPanel>
-              <TextBlock Text=""📡 UPDATE-KANAL &amp; AUTOMATIK"" Style=""{StaticResource CardTitleStyle}""/>
+        <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
+          <DockPanel LastChildFill=""False"">
+            <StackPanel DockPanel.Dock=""Top"">
+              <TextBlock Text=""🚀 UPDATE-STEUERUNG"" Style=""{StaticResource CardTitleStyle}""/>
               <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
 
-              <Border x:Name=""BdChanStable"" Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,10"">
+              <Border x:Name=""BdUpdBanner"" Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1.5"" CornerRadius=""6"" Padding=""12,10"" Margin=""0,0,0,12"">
                 <StackPanel>
-                  <RadioButton x:Name=""RbChanStable"" GroupName=""UpdChan"" Content=""Stable — GitHub Releases (main)"" Style=""{StaticResource DarkRadio}""/>
-                  <TextBlock Text=""Empfohlen für Live-Betrieb. Lädt nur getestete Releases."" Style=""{StaticResource HintStyle}"" Margin=""25,4,0,0""/>
+                  <TextBlock Text=""Installierte Version:"" Style=""{StaticResource HintStyle}""/>
+                  <TextBlock x:Name=""TxtUpdBannerVer"" Text=""v3.0.0-dev (DEV)"" FontSize=""15"" FontWeight=""Bold"" Foreground=""#C49BFF"" Margin=""0,2,0,4""/>
+                  <TextBlock x:Name=""TxtUpdBannerStatus"" Text=""Bereit für Update-Prüfung."" Foreground=""#D0D0E4"" FontSize=""12"" TextWrapping=""Wrap""/>
                 </StackPanel>
               </Border>
 
-              <Border x:Name=""BdChanDev"" Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,16"">
-                <StackPanel>
-                  <RadioButton x:Name=""RbChanDev"" GroupName=""UpdChan"" Content=""Dev — Test-Branch (dev)"" Style=""{StaticResource DarkRadio}""/>
-                  <TextBlock Text=""Für Testbots &amp; v3.0-Vorschau. Zieht direkt vom dev-Branch."" Style=""{StaticResource HintStyle}"" Margin=""25,4,0,0""/>
-                </StackPanel>
-              </Border>
-
-              <CheckBox x:Name=""ChkAutoUpd"" Content=""Automatisch beim Start &amp; alle 24h prüfen"" Style=""{StaticResource DarkCheckBox}"" Margin=""0,0,0,10""/>
-              <CheckBox x:Name=""ChkNotifyChat"" Content=""Update-Hinweis im Twitch-Chat anzeigen"" Style=""{StaticResource DarkCheckBox}""/>
+              <Button x:Name=""BtnCheckNow"" Content=""🔍 Jetzt auf Updates prüfen"" Style=""{StaticResource DarkButton}"" Margin=""0,0,0,8""/>
+              <Button x:Name=""BtnDlUpdate"" Content=""⬇️ Update herunterladen (update.sb)"" Style=""{StaticResource PrimaryButton}"" Margin=""0,0,0,8""/>
+              <Button x:Name=""BtnRollback"" Content=""⏪ Rollback auf letztes Stable-Release"" Style=""{StaticResource AmberButton}"" Margin=""0,0,0,8""/>
+              <Button x:Name=""BtnOpenUpdDir"" Content=""📂 Update-Ordner öffnen"" Style=""{StaticResource DarkButton}""/>
             </StackPanel>
-          </Border>
 
-          <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
-            <DockPanel LastChildFill=""False"">
-              <StackPanel DockPanel.Dock=""Top"">
-                <TextBlock Text=""📦 AKTIONEN &amp; ROLLBACK"" Style=""{StaticResource CardTitleStyle}""/>
-                <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
-
-                <Button x:Name=""BtnCheckNow"" Content=""🔍 Jetzt auf Updates prüfen"" Style=""{StaticResource DarkButton}"" Margin=""0,0,0,9""/>
-                <Button x:Name=""BtnDlUpdate"" Content=""⬇️ Update herunterladen (update.sb → Zwischenablage)"" Style=""{StaticResource PrimaryButton}"" Margin=""0,0,0,9""/>
-                <Button x:Name=""BtnDlFull"" Content=""📥 Voll-Setup laden (import.sb → Zwischenablage)"" Style=""{StaticResource DarkButton}"" Margin=""0,0,0,14""/>
-
-                <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,14""/>
-                <Button x:Name=""BtnRollback"" Content=""↩️ Auf Stable zurückwechseln (Rollback auf Release)"" Style=""{StaticResource AmberButton}"" Margin=""0,0,0,6""/>
-                <TextBlock Text=""Lädt das neueste Stable-Release (z. B. v2.5.1 update.sb) herunter &amp; kopiert es in die Zwischenablage. Alte v2.5.1-Actions bleiben erhalten!"" Style=""{StaticResource HintStyle}"" TextAlignment=""Center""/>
-              </StackPanel>
-
-              <DockPanel DockPanel.Dock=""Bottom"">
-                <TextBlock Text=""Ablage: plugins\sbot_bankheist\updates\"" Style=""{StaticResource HintStyle}"" VerticalAlignment=""Center""/>
-                <Button x:Name=""BtnOpenUpdDir"" DockPanel.Dock=""Right"" Content=""📁 Ordner öffnen"" Style=""{StaticResource DarkButton}"" Padding=""10,5"" HorizontalAlignment=""Right""/>
-              </DockPanel>
-            </DockPanel>
-          </Border>
-        </Grid>
-      </DockPanel>
+            <TextBlock DockPanel.Dock=""Bottom"" Text=""Ablage: plugins\sbot_bankheist\updates\&lt;ver|dev-sha&gt;\update.sb"" Style=""{StaticResource HintStyle}""/>
+          </DockPanel>
+        </Border>
+      </Grid>
 
       <!-- TAB 5: SYSTEM & STATUS -->
       <Grid x:Name=""TabPanel4"" Visibility=""Collapsed"">
@@ -5323,7 +5304,6 @@ public class CPHInline
         var chkNotifyChat = (CheckBox)win.FindName("ChkNotifyChat");
         var btnCheckNow = (Button)win.FindName("BtnCheckNow");
         var btnDlUpdate = (Button)win.FindName("BtnDlUpdate");
-        var btnDlFull = (Button)win.FindName("BtnDlFull");
         var btnRollback = (Button)win.FindName("BtnRollback");
         var btnOpenUpdDir = (Button)win.FindName("BtnOpenUpdDir");
 
@@ -5660,14 +5640,6 @@ public class CPHInline
             string selChan = rbChanDev.IsChecked == true ? "dev" : "stable";
             UpdateDownloadResult dl = DownloadUpdatePackageCore(selChan, true, false, true);
             MessageBox.Show(win, dl.Message, dl.Success ? "Update heruntergeladen" : "Update fehlgeschlagen", MessageBoxButton.OK, dl.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
-            txtStatus.Text = dl.Message;
-        };
-
-        btnDlFull.Click += delegate
-        {
-            string selChan = rbChanDev.IsChecked == true ? "dev" : "stable";
-            UpdateDownloadResult dl = DownloadUpdatePackageCore(selChan, true, true, true);
-            MessageBox.Show(win, dl.Message, dl.Success ? "Voll-Setup heruntergeladen" : "Download fehlgeschlagen", MessageBoxButton.OK, dl.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
             txtStatus.Text = dl.Message;
         };
 
