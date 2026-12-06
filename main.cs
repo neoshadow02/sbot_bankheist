@@ -113,7 +113,7 @@ public class CPHInline
         RegexTimeout);
 
     private static readonly Regex StrictCommitShaRegex = new Regex(
-        @"^[0-9a-fA-F]{7,40}$",
+        @"^[0-9a-fA-F]{7,64}$",
         RegexOptions.Compiled,
         RegexTimeout);
 
@@ -1039,7 +1039,7 @@ public class CPHInline
 
     private bool IsSafeCommitSha(string sha)
     {
-        if (string.IsNullOrWhiteSpace(sha) || sha.Length > 40)
+        if (string.IsNullOrWhiteSpace(sha) || sha.Length > 64)
             return false;
         try { return StrictCommitShaRegex.IsMatch(sha); }
         catch { return false; }
