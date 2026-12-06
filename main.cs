@@ -5097,33 +5097,6 @@ public class CPHInline
         <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"">
           <DockPanel LastChildFill=""False"">
             <StackPanel DockPanel.Dock=""Top"">
-              <TextBlock Text=""⏱️ TIMER, DIAGNOSE &amp; ABLAGE"" Style=""{StaticResource CardTitleStyle}""/>
-              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
-
-              <TextBlock Text=""Join-Timer GUID (heistJoinTimerId)"" Margin=""0,0,0,4""/>
-              <TextBox x:Name=""TxtJoinTimer"" Style=""{StaticResource DarkTextBox}"" FontFamily=""Consolas"" FontSize=""12"" Margin=""0,0,0,12""/>
-
-              <TextBlock Text=""Cooldown-Timer GUID (heistCooldownTimerId)"" Margin=""0,0,0,4""/>
-              <TextBox x:Name=""TxtCdTimer"" Style=""{StaticResource DarkTextBox}"" FontFamily=""Consolas"" FontSize=""12"" Margin=""0,0,0,14""/>
-
-              <CheckBox x:Name=""ChkDebug"" Content=""Erweitertes Debug-Logging aktivieren (heistDebugApiErrors)"" Style=""{StaticResource DarkCheckBox}"" Margin=""0,0,0,16""/>
-
-              <Border Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"">
-                <TextBlock Text=""💾 Einstellungen &amp; Backups:&#10;settings.json: plugins\sbot_bankheist\data\settings.json&#10;Auto-Backups: plugins\sbot_bankheist\data\backups\ (letzte 10)"" Style=""{StaticResource HintStyle}"" LineHeight=""18""/>
-              </Border>
-            </StackPanel>
-
-            <Grid DockPanel.Dock=""Bottom"">
-              <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""10""/><ColumnDefinition Width=""*""/></Grid.ColumnDefinitions>
-              <Button x:Name=""BtnOpenPluginDir"" Grid.Column=""0"" Content=""📁 Plugin-Ordner öffnen"" Style=""{StaticResource DarkButton}""/>
-              <Button x:Name=""BtnMigrate"" Grid.Column=""2"" Content=""📋 Migration aus v2.5.1"" Style=""{StaticResource DarkButton}""/>
-            </Grid>
-          </DockPanel>
-        </Border>
-
-        <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
-          <DockPanel LastChildFill=""False"">
-            <StackPanel DockPanel.Dock=""Top"">
               <DockPanel Margin=""0,0,0,8"">
                 <TextBlock Text=""📡 LIVE-STATUS &amp; NOTFALL-STEUERUNG"" Foreground=""#D7C2FF"" FontWeight=""Bold"" FontSize=""12.5"" VerticalAlignment=""Center""/>
                 <StackPanel DockPanel.Dock=""Right"" Orientation=""Horizontal"" HorizontalAlignment=""Right"" VerticalAlignment=""Center"">
@@ -5133,16 +5106,50 @@ public class CPHInline
               </DockPanel>
               <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
 
-              <Border Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"" Margin=""0,0,0,14"">
+              <Border Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"" Margin=""0,0,0,10"">
                 <TextBlock x:Name=""TxtLiveBox"" Foreground=""#E8E8F4"" FontSize=""12.5"" TextWrapping=""Wrap"" LineHeight=""20""/>
               </Border>
 
-              <Button x:Name=""BtnRunSetup"" Content=""⚙️ Setup / Timer-Intervalle synchronisieren"" Style=""{StaticResource DarkButton}"" Margin=""0,0,0,9""/>
-              <Button x:Name=""BtnResetCd"" Content=""⏱️ Cooldown sofort zurücksetzen"" Style=""{StaticResource AmberButton}"" Margin=""0,0,0,9""/>
+              <TextBlock Text=""Join-Timer GUID (heistJoinTimerId)"" Margin=""0,0,0,3""/>
+              <TextBox x:Name=""TxtJoinTimer"" Style=""{StaticResource DarkTextBox}"" FontFamily=""Consolas"" FontSize=""11.5"" Margin=""0,0,0,8""/>
+
+              <TextBlock Text=""Cooldown-Timer GUID (heistCooldownTimerId)"" Margin=""0,0,0,3""/>
+              <TextBox x:Name=""TxtCdTimer"" Style=""{StaticResource DarkTextBox}"" FontFamily=""Consolas"" FontSize=""11.5"" Margin=""0,0,0,10""/>
+
+              <Button x:Name=""BtnRunSetup"" Content=""⚙️ Setup / Timer-Intervalle synchronisieren"" Style=""{StaticResource DarkButton}"" Margin=""0,0,0,8""/>
+              <Button x:Name=""BtnResetCd"" Content=""⏱️ Cooldown sofort zurücksetzen"" Style=""{StaticResource AmberButton}"" Margin=""0,0,0,8""/>
               <Button x:Name=""BtnAbortLobby"" Content=""🛑 Laufende Lobby abbrechen &amp; Einsätze erstatten"" Style=""{StaticResource DangerButton}""/>
             </StackPanel>
 
             <TextBlock DockPanel.Dock=""Bottom"" Text=""Hinweis: Änderungen werden nach Klick auf „Speichern“ sofort von allen laufenden Actions übernommen."" Style=""{StaticResource HintStyle}""/>
+          </DockPanel>
+        </Border>
+
+        <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
+          <DockPanel LastChildFill=""False"">
+            <StackPanel DockPanel.Dock=""Top"">
+              <TextBlock Text=""🛠️ DIAGNOSE, DEBUG &amp; ABLAGE"" Style=""{StaticResource CardTitleStyle}""/>
+              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+              <CheckBox x:Name=""ChkDebug"" Content=""Erweitertes Debug-Logging im Streamer.bot-Log aktivieren"" Style=""{StaticResource DarkCheckBox}"" Margin=""0,0,0,14""/>
+
+              <Border Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"" Margin=""0,0,0,14"">
+                <TextBlock Text=""💾 Einheitliche Plugin-Ablagestruktur:&#10;• settings.json: plugins\sbot_bankheist\data\settings.json&#10;• Auto-Backups: plugins\sbot_bankheist\data\backups\ (letzte 10)&#10;• StreamElements JWT: plugins\sbot_bankheist\data\streamelements_jwt.txt&#10;• GitHub Token: plugins\sbot_bankheist\data\github_token.txt&#10;• Updates: plugins\sbot_bankheist\updates\&lt;ver|dev-sha&gt;\"" Style=""{StaticResource HintStyle}"" LineHeight=""18""/>
+              </Border>
+            </StackPanel>
+
+            <StackPanel DockPanel.Dock=""Bottom"">
+              <Grid Margin=""0,0,0,8"">
+                <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/> <ColumnDefinition Width=""10""/> <ColumnDefinition Width=""*""/></Grid.ColumnDefinitions>
+                <Button x:Name=""BtnOpenPluginDir"" Grid.Column=""0"" Content=""📂 Plugin-Ordner"" Style=""{StaticResource DarkButton}""/>
+                <Button x:Name=""BtnOpenDataDir"" Grid.Column=""2"" Content=""📁 Data-Ordner"" Style=""{StaticResource DarkButton}""/>
+              </Grid>
+              <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/> <ColumnDefinition Width=""10""/> <ColumnDefinition Width=""*""/></Grid.ColumnDefinitions>
+                <Button x:Name=""BtnOpenBackupsDir"" Grid.Column=""0"" Content=""🗂️ Backups-Ordner"" Style=""{StaticResource DarkButton}""/>
+                <Button x:Name=""BtnMigrate"" Grid.Column=""2"" Content=""📋 Legacy-Migration"" Style=""{StaticResource AmberButton}""/>
+              </Grid>
+            </StackPanel>
           </DockPanel>
         </Border>
       </Grid>
