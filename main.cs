@@ -63,8 +63,8 @@ public class CPHInline
     private const int MaxImportDecompressedBytes = 4 * 1024 * 1024; // 4 MB (zip-bomb protection)
 
     private const string DefaultCommand = "!heist";
-    private const string DefaultJoinTimerName = "[MINIGAME] Bankheist Multilingual - Timer - Join";
-    private const string DefaultCooldownTimerName = "[MINIGAME] Bankheist Multilingual - Timer - Cooldown";
+    private const string DefaultJoinTimerName = "[Bankheist] - Timer - Join";
+    private const string DefaultCooldownTimerName = "[Bankheist] - Timer - Cooldown";
     private const string DefaultJoinTimerGuid = "0d960e11-bfcd-4ed0-8401-84057c32accb";
     private const string DefaultCooldownTimerGuid = "f9aca711-29c1-4dda-bb56-db62f88a9064";
 
