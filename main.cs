@@ -5,8 +5,17 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -15,24 +24,35 @@ public class CPHInline
     // =========================================================================
     // CONSTANTS & MODELS
     // =========================================================================
-    private const string ScriptVersion = "2.5.1";
+    private const string ScriptVersion = "3.0.0-dev";
+    private const string DefaultUpdateChannel = "dev";
     private const string GitHubRepoOwner = "neoshadow02";
     private const string GitHubRepoName = "sbot_bankheist";
     private const string GitHubRepoUrl = "https://github.com/" + GitHubRepoOwner + "/" + GitHubRepoName;
     private const string GitHubLatestReleaseUrl = "https://api.github.com/repos/" + GitHubRepoOwner + "/" + GitHubRepoName + "/releases/latest";
+    private const string GitHubDevCommitUrl = "https://api.github.com/repos/" + GitHubRepoOwner + "/" + GitHubRepoName + "/commits/dev";
     private const string GitHubReleasesFallbackUrl = "https://github.com/" + GitHubRepoOwner + "/" + GitHubRepoName + "/releases/latest";
+    private const string GitHubDevBranchUrl = "https://github.com/" + GitHubRepoOwner + "/" + GitHubRepoName + "/tree/dev";
+    private const string GitHubDevCommitsListUrl = "https://api.github.com/repos/" + GitHubRepoOwner + "/" + GitHubRepoName + "/commits?sha=dev&per_page=15";
+    private const string GitHubReleasesListUrl = "https://api.github.com/repos/" + GitHubRepoOwner + "/" + GitHubRepoName + "/releases?per_page=10";
+    private const string GitHubDevCommitsWebUrl = "https://github.com/" + GitHubRepoOwner + "/" + GitHubRepoName + "/commits/dev";
+    private const string GitHubReleasesWebUrl = "https://github.com/" + GitHubRepoOwner + "/" + GitHubRepoName + "/releases";
     private const string GitHubReleaseUrlPrefix = "https://github.com/" + GitHubRepoOwner + "/" + GitHubRepoName + "/";
     private const string GitHubRawFileUrlTemplate = "https://raw.githubusercontent.com/" + GitHubRepoOwner + "/" + GitHubRepoName + "/{0}/{1}";
+    private const int MaxChangelogJsonBytes = 512 * 1024;
 
     private const string PluginsRootFolderName = "plugins";
     private const string PluginUpdatesFolderName = "updates";
-    private const string PluginUpdatesVersionFolderName = "version";
     private const string PluginDataFolderName = "data";
+    private const string PluginBackupsFolderName = "backups";
+    private const string PluginSettingsFileName = "settings.json";
     private const string PluginReadmeLinkFileName = "readme.lnk";
     private const string PluginReadmeUrlFallbackFileName = "readme.url";
     private const string GitHubTokenFileName = "github_token.txt";
+    private const string StreamElementsJwtFileName = "streamelements_jwt.txt";
     private const string GitHubTokenEnvVar = "SBOT_BANKHEIST_GITHUB_TOKEN";
 
+    private const int MaxSettingsBackups = 10;
     private const int UpdateCheckIntervalHours = 24;
     private const int ManualUpdateCooldownSeconds = 15;
     private const int UpdateCheckTimeoutMs = 3000;
@@ -43,10 +63,13 @@ public class CPHInline
     private const int MaxImportDecompressedBytes = 4 * 1024 * 1024; // 4 MB (zip-bomb protection)
 
     private const string DefaultCommand = "!heist";
-    private const string DefaultJoinTimerName = "[MINIGAME] Bankheist Multilingual - Timer - Join";
-    private const string DefaultCooldownTimerName = "[MINIGAME] Bankheist Multilingual - Timer - Cooldown";
+    private const string DefaultJoinTimerName = "[Bankheist] - Timer - Join";
+    private const string DefaultCooldownTimerName = "[Bankheist] - Timer - Cooldown";
+    private const string DefaultJoinTimerGuid = "0d960e11-bfcd-4ed0-8401-84057c32accb";
+    private const string DefaultCooldownTimerGuid = "f9aca711-29c1-4dda-bb56-db62f88a9064";
 
     private const string VarHeistActive = "heist_active";
+    private const string VarHeistExecuting = "heist_executing";
     private const string VarCooldownActive = "heist_cooldown_active";
     private const string VarParticipants = "heist_participants";
     private const string VarStartTimeIso = "heist_start_time_iso";
@@ -57,6 +80,9 @@ public class CPHInline
     private const string VarUpdateAvailable = "heist_update_available";
     private const string VarLastUpdateCheckIso = "heist_last_update_check_iso";
     private const string VarLastManualUpdateIso = "heist_last_manual_update_iso";
+    private const string VarUpdateChannel = "heist_update_channel";
+    private const string VarInstalledDevSha = "heist_installed_dev_sha";
+    private const string VarLatestDevSha = "heist_latest_dev_sha";
 
     private const string RoleBroadcaster = "broadcaster";
     private const string RoleMod = "mod";
@@ -64,8 +90,15 @@ public class CPHInline
     private const string RoleUser = "user";
 
     private static readonly object StateLock = new object();
+    private static readonly object SettingsLock = new object();
+    private static readonly object UiLock = new object();
     private static readonly object RngLock = new object();
     private static readonly Random Rng = new Random();
+
+    private static BankheistSettings CachedSettings;
+    private static DateTime CachedSettingsWriteUtc = DateTime.MinValue;
+    private static string CachedSettingsPath = "";
+    private static Window ActiveSettingsWindow;
 
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(200);
 
@@ -76,6 +109,16 @@ public class CPHInline
 
     private static readonly Regex StrictCleanVersionRegex = new Regex(
         @"^\d+\.\d+(?:\.\d+){0,2}$",
+        RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex StrictCommitShaRegex = new Regex(
+        @"^[0-9a-fA-F]{7,64}$",
+        RegexOptions.Compiled,
+        RegexTimeout);
+
+    private static readonly Regex StrictUpdateFolderRegex = new Regex(
+        @"^(?:\d+\.\d+(?:\.\d+){0,2}|dev-[0-9a-fA-F]{7,12})$",
         RegexOptions.Compiled,
         RegexTimeout);
 
@@ -101,6 +144,138 @@ public class CPHInline
         public string Role { get; set; }
     }
 
+    private sealed class BankheistSettings
+    {
+        public int SchemaVersion { get; set; }
+        public string PointsSystem { get; set; }
+        public string PointsVariable { get; set; }
+        public long DefaultPoints { get; set; }
+        public string StreamElementsChannelId { get; set; }
+        public int PointsApiTimeoutMs { get; set; }
+        public string WordPoints { get; set; }
+
+        public long MinBet { get; set; }
+        public long MaxBet { get; set; }
+        public int MinParticipants { get; set; }
+        public double WinMultiplier { get; set; }
+        public int JoinTime { get; set; }
+        public int Cooldown { get; set; }
+
+        public int ChanceBroadcaster { get; set; }
+        public int ChanceMod { get; set; }
+        public int ChanceVip { get; set; }
+        public int ChanceUser { get; set; }
+
+        public string JoinTimerId { get; set; }
+        public string CooldownTimerId { get; set; }
+        public bool DebugApiErrors { get; set; }
+
+        public string Language { get; set; }
+        public Dictionary<string, string> CustomMessages { get; set; }
+
+        public string UpdateChannel { get; set; }
+        public bool CheckForUpdates { get; set; }
+        public bool UpdateNotifyChat { get; set; }
+
+        public static BankheistSettings CreateDefaults()
+        {
+            return new BankheistSettings
+            {
+                SchemaVersion = 1,
+                PointsSystem = "streamerbot",
+                PointsVariable = "points",
+                DefaultPoints = 1000,
+                StreamElementsChannelId = "",
+                PointsApiTimeoutMs = 7000,
+                WordPoints = "Rupees",
+                MinBet = 50,
+                MaxBet = 2000,
+                MinParticipants = 1,
+                WinMultiplier = 1.8,
+                JoinTime = 120,
+                Cooldown = 600,
+                ChanceBroadcaster = 95,
+                ChanceMod = 80,
+                ChanceVip = 70,
+                ChanceUser = 50,
+                JoinTimerId = DefaultJoinTimerGuid,
+                CooldownTimerId = DefaultCooldownTimerGuid,
+                DebugApiErrors = false,
+                Language = "de",
+                CustomMessages = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                UpdateChannel = DefaultUpdateChannel,
+                CheckForUpdates = true,
+                UpdateNotifyChat = true
+            };
+        }
+
+        public BankheistSettings Clone()
+        {
+            var copy = new BankheistSettings
+            {
+                SchemaVersion = SchemaVersion,
+                PointsSystem = PointsSystem,
+                PointsVariable = PointsVariable,
+                DefaultPoints = DefaultPoints,
+                StreamElementsChannelId = StreamElementsChannelId,
+                PointsApiTimeoutMs = PointsApiTimeoutMs,
+                WordPoints = WordPoints,
+                MinBet = MinBet,
+                MaxBet = MaxBet,
+                MinParticipants = MinParticipants,
+                WinMultiplier = WinMultiplier,
+                JoinTime = JoinTime,
+                Cooldown = Cooldown,
+                ChanceBroadcaster = ChanceBroadcaster,
+                ChanceMod = ChanceMod,
+                ChanceVip = ChanceVip,
+                ChanceUser = ChanceUser,
+                JoinTimerId = JoinTimerId,
+                CooldownTimerId = CooldownTimerId,
+                DebugApiErrors = DebugApiErrors,
+                Language = Language,
+                CustomMessages = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                UpdateChannel = UpdateChannel,
+                CheckForUpdates = CheckForUpdates,
+                UpdateNotifyChat = UpdateNotifyChat
+            };
+            if (CustomMessages != null)
+            {
+                foreach (var kvp in CustomMessages)
+                    copy.CustomMessages[kvp.Key] = kvp.Value;
+            }
+            return copy;
+        }
+    }
+
+    private sealed class UpdateCheckResult
+    {
+        public bool Success { get; set; }
+        public string Channel { get; set; }
+        public string CurrentVersion { get; set; }
+        public string RemoteVersion { get; set; }
+        public string TagOrRef { get; set; }
+        public string FolderName { get; set; }
+        public string RemoteSha { get; set; }
+        public bool UpdateAvailable { get; set; }
+        public bool IsDowngrade { get; set; }
+        public string ReleaseUrl { get; set; }
+        public string Message { get; set; }
+    }
+
+    private sealed class UpdateDownloadResult
+    {
+        public bool Success { get; set; }
+        public bool UpToDate { get; set; }
+        public bool CopiedToClipboard { get; set; }
+        public string Channel { get; set; }
+        public string TargetVersion { get; set; }
+        public string FileKind { get; set; }
+        public string FilePath { get; set; }
+        public string ReleaseUrl { get; set; }
+        public string Message { get; set; }
+    }
+
     // =========================================================================
     // ENTRY POINT 1: CHAT COMMAND
     // =========================================================================
@@ -122,8 +297,8 @@ public class CPHInline
         // Canonical standalone update commands if bound directly to Execute() (e.g. "!heistGetUpdate", "!heistUpdate")
         if (usedCommandLower.EndsWith("getupdate", StringComparison.Ordinal))
         {
-            ParseUpdateDownloadFlags(rawInput, out bool forceCmd, out bool fullCmd);
-            HandleGetUpdateCommand(usedCommand, lang, forceCmd, fullCmd);
+            ParseUpdateDownloadFlags(rawInput, out bool forceCmd, out bool fullCmd, out string channelCmd);
+            HandleGetUpdateCommand(usedCommand, lang, forceCmd, fullCmd, channelCmd);
             return true;
         }
 
@@ -131,8 +306,8 @@ public class CPHInline
         {
             if (inputTokens.Length > 0 && (inputTokens[0] == "get" || inputTokens[0] == "getupdate" || inputTokens[0] == "download"))
             {
-                ParseUpdateDownloadFlags(rawInput, out bool forceCmdAlias, out bool fullCmdAlias);
-                HandleGetUpdateCommand(usedCommand, lang, forceCmdAlias, fullCmdAlias);
+                ParseUpdateDownloadFlags(rawInput, out bool forceCmdAlias, out bool fullCmdAlias, out string channelCmdAlias);
+                HandleGetUpdateCommand(usedCommand, lang, forceCmdAlias, fullCmdAlias, channelCmdAlias);
                 return true;
             }
 
@@ -149,13 +324,13 @@ public class CPHInline
         }
 
         // Subcommand update / version check & download aliases (Broadcaster / Editor test only):
-        //   "!heist update", "!heist version", "!heist update get [force] [full]"
+        //   "!heist update", "!heist version", "!heist update get [force] [full] [stable|dev]"
         if (inputTokens.Length > 0 && (inputTokens[0] == "update" || inputTokens[0] == "version"))
         {
             if (inputTokens.Length >= 2 && (inputTokens[1] == "get" || inputTokens[1] == "getupdate" || inputTokens[1] == "download"))
             {
-                ParseUpdateDownloadFlags(rawInput, out bool forceAlias, out bool fullAlias);
-                HandleGetUpdateCommand(usedCommand, lang, forceAlias, fullAlias);
+                ParseUpdateDownloadFlags(rawInput, out bool forceAlias, out bool fullAlias, out string channelAlias);
+                HandleGetUpdateCommand(usedCommand, lang, forceAlias, fullAlias, channelAlias);
                 return true;
             }
 
@@ -164,11 +339,11 @@ public class CPHInline
         }
 
         // Subcommand 1-Click Update Download (Broadcaster / Editor test only):
-        //   !heist getupdate [force] [full]
+        //   !heist getupdate [force] [full] [stable|dev]
         if (inputTokens.Length > 0 && inputTokens[0] == "getupdate")
         {
-            ParseUpdateDownloadFlags(rawInput, out bool forceDownload, out bool fullImport);
-            HandleGetUpdateCommand(usedCommand, lang, forceDownload, fullImport);
+            ParseUpdateDownloadFlags(rawInput, out bool forceDownload, out bool fullImport, out string channelDownload);
+            HandleGetUpdateCommand(usedCommand, lang, forceDownload, fullImport, channelDownload);
             return true;
         }
 
@@ -409,83 +584,91 @@ public class CPHInline
             return true;
         }
 
-        SafeSendMessage(msgProgress.Replace("%command%", usedCommand));
-
-        var survivors = new List<string>();
-        var caught = new List<string>();
-        long totalPayout = 0;
-        bool payoutError = false;
-
-        foreach (var participant in participants.Values)
+        CPH.SetGlobalVar(VarHeistExecuting, true, false);
+        try
         {
-            if (participant == null || participant.Bet <= 0)
-                continue;
+            SafeSendMessage(msgProgress.Replace("%command%", usedCommand));
 
-            int survivalChance = GetSurvivalChanceForRole(
-                participant.Role,
-                chanceBroadcaster,
-                chanceMod,
-                chanceVip,
-                chanceUser);
+            var survivors = new List<string>();
+            var caught = new List<string>();
+            long totalPayout = 0;
+            bool payoutError = false;
 
-            string safeUser = SanitizeUserName(participant.UserName);
-            int roll = NextRandomPercent();
-            if (roll <= survivalChance)
+            foreach (var participant in participants.Values)
             {
-                long winAmount = CalculatePayout(participant.Bet, winMultiplier);
-                DebugLog($"{SanitizeLogText(safeUser)} ({participant.Role}, {survivalChance}%) WON! Roll: {roll} | Bet: {participant.Bet} | Multiplier: {winMultiplier} | Payout: {winAmount}");
+                if (participant == null || participant.Bet <= 0)
+                    continue;
 
-                if (!AddUserPoints(participant.UserId, participant.UserName, pointsVariable, winAmount))
+                int survivalChance = GetSurvivalChanceForRole(
+                    participant.Role,
+                    chanceBroadcaster,
+                    chanceMod,
+                    chanceVip,
+                    chanceUser);
+
+                string safeUser = SanitizeUserName(participant.UserName);
+                int roll = NextRandomPercent();
+                if (roll <= survivalChance)
                 {
-                    CPH.LogError($"[Bankheist] Failed to add {winAmount} points to {SanitizeLogText(safeUser)}.");
-                    payoutError = true;
-                }
+                    long winAmount = CalculatePayout(participant.Bet, winMultiplier);
+                    DebugLog($"{SanitizeLogText(safeUser)} ({participant.Role}, {survivalChance}%) WON! Roll: {roll} | Bet: {participant.Bet} | Multiplier: {winMultiplier} | Payout: {winAmount}");
 
-                survivors.Add(safeUser);
-                totalPayout = SafeAdd(totalPayout, winAmount);
+                    if (!AddUserPoints(participant.UserId, participant.UserName, pointsVariable, winAmount))
+                    {
+                        CPH.LogError($"[Bankheist] Failed to add {winAmount} points to {SanitizeLogText(safeUser)}.");
+                        payoutError = true;
+                    }
+
+                    survivors.Add(safeUser);
+                    totalPayout = SafeAdd(totalPayout, winAmount);
+                }
+                else
+                {
+                    DebugLog($"{SanitizeLogText(safeUser)} ({participant.Role}, {survivalChance}%) lost (caught). Roll: {roll} | Bet: {participant.Bet}.");
+                    caught.Add(safeUser);
+                }
+            }
+
+            string survivorsText = survivors.Count > 0 ? string.Join(", ", survivors) : nobodySurvivors;
+            string caughtText = caught.Count > 0 ? string.Join(", ", caught) : nobodyCaught;
+
+            string selectedTemplate;
+            if (survivors.Count > 0 && caught.Count == 0)
+                selectedTemplate = msgSuccess;
+            else if (survivors.Count > 0 && caught.Count > 0)
+                selectedTemplate = msgPartial;
+            else
+                selectedTemplate = msgFailed;
+
+            string finalMsg = selectedTemplate
+                .Replace("%survivors%", survivorsText)
+                .Replace("%caught%", caughtText)
+                .Replace("%payout%", totalPayout.ToString(CultureInfo.InvariantCulture))
+                .Replace("%command%", usedCommand);
+
+            SafeSendMessage(finalMsg);
+            if (payoutError)
+                SafeSendMessage(msgPointsApiError.Replace("%command%", usedCommand));
+
+            ClearLobbyState();
+
+            if (cooldownSeconds > 0)
+            {
+                lock (StateLock)
+                {
+                    CPH.SetGlobalVar(VarCooldownActive, true, false);
+                    CPH.SetGlobalVar(VarLastRunIso, GetUtcNow().ToString("o", CultureInfo.InvariantCulture), true);
+                }
+                StartTimer(cooldownTimerId, DefaultCooldownTimerName, cooldownSeconds);
             }
             else
             {
-                DebugLog($"{SanitizeLogText(safeUser)} ({participant.Role}, {survivalChance}%) lost (caught). Roll: {roll} | Bet: {participant.Bet}.");
-                caught.Add(safeUser);
+                ResetCooldownInternal(false);
             }
         }
-
-        string survivorsText = survivors.Count > 0 ? string.Join(", ", survivors) : nobodySurvivors;
-        string caughtText = caught.Count > 0 ? string.Join(", ", caught) : nobodyCaught;
-
-        string selectedTemplate;
-        if (survivors.Count > 0 && caught.Count == 0)
-            selectedTemplate = msgSuccess;
-        else if (survivors.Count > 0 && caught.Count > 0)
-            selectedTemplate = msgPartial;
-        else
-            selectedTemplate = msgFailed;
-
-        string finalMsg = selectedTemplate
-            .Replace("%survivors%", survivorsText)
-            .Replace("%caught%", caughtText)
-            .Replace("%payout%", totalPayout.ToString(CultureInfo.InvariantCulture))
-            .Replace("%command%", usedCommand);
-
-        SafeSendMessage(finalMsg);
-        if (payoutError)
-            SafeSendMessage(msgPointsApiError.Replace("%command%", usedCommand));
-
-        ClearLobbyState();
-
-        if (cooldownSeconds > 0)
+        finally
         {
-            lock (StateLock)
-            {
-                CPH.SetGlobalVar(VarCooldownActive, true, false);
-                CPH.SetGlobalVar(VarLastRunIso, GetUtcNow().ToString("o", CultureInfo.InvariantCulture), true);
-            }
-            StartTimer(cooldownTimerId, DefaultCooldownTimerName, cooldownSeconds);
-        }
-        else
-        {
-            ResetCooldownInternal(false);
+            CPH.SetGlobalVar(VarHeistExecuting, false, false);
         }
 
         return true;
@@ -577,8 +760,8 @@ public class CPHInline
             string[] tokens = rawInput.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
             if (tokens.Length > 0 && (tokens[0] == "get" || tokens[0] == "getupdate" || tokens[0] == "download"))
             {
-                ParseUpdateDownloadFlags(rawInput, out bool forceDownload, out bool fullImport);
-                HandleGetUpdateCommand(usedCommand, lang, forceDownload, fullImport);
+                ParseUpdateDownloadFlags(rawInput, out bool forceDownload, out bool fullImport, out string channelOverride);
+                HandleGetUpdateCommand(usedCommand, lang, forceDownload, fullImport, channelOverride);
                 return true;
             }
 
@@ -606,12 +789,58 @@ public class CPHInline
 
             string lang = GetLanguage();
             SyncSettingsFromArgs(lang);
-            ParseUpdateDownloadFlags(GetArgString("rawInput"), out bool forceDownload, out bool fullImport);
-            HandleGetUpdateCommand(usedCommand, lang, forceDownload, fullImport);
+            ParseUpdateDownloadFlags(GetArgString("rawInput"), out bool forceDownload, out bool fullImport, out string channelOverride);
+            HandleGetUpdateCommand(usedCommand, lang, forceDownload, fullImport, channelOverride);
         }
         catch (Exception ex)
         {
             CPH.LogError($"[Bankheist] Error in DownloadUpdate: {SanitizeLogText(ex.Message)}");
+        }
+        return true;
+    }
+
+    // =========================================================================
+    // ENTRY POINT 7: METHOD EXECUTE - Native Dark-Mode Settings GUI
+    // =========================================================================
+    public bool OpenSettingsGui()
+    {
+        try
+        {
+            EnsurePluginDirectoryAndReadmeLink();
+            // Trigger initial migration from v2.5.1 if settings.json does not exist yet
+            GetLoadedSettings();
+
+            lock (UiLock)
+            {
+                if (ActiveSettingsWindow != null)
+                {
+                    try
+                    {
+                        ActiveSettingsWindow.Dispatcher.Invoke((Action)delegate
+                        {
+                            if (ActiveSettingsWindow.WindowState == WindowState.Minimized)
+                                ActiveSettingsWindow.WindowState = WindowState.Normal;
+                            ActiveSettingsWindow.Activate();
+                            ActiveSettingsWindow.Topmost = true;
+                            ActiveSettingsWindow.Topmost = false;
+                        });
+                        return true;
+                    }
+                    catch
+                    {
+                        ActiveSettingsWindow = null;
+                    }
+                }
+            }
+
+            var uiThread = new Thread(RunSettingsGuiThread);
+            uiThread.SetApartmentState(ApartmentState.STA);
+            uiThread.IsBackground = true;
+            uiThread.Start();
+        }
+        catch (Exception ex)
+        {
+            CPH.LogError($"[Bankheist] Error opening Settings GUI: {SanitizeLogText(ex.Message)}");
         }
         return true;
     }
@@ -765,10 +994,31 @@ public class CPHInline
         RunUpdateCheck(usedCommand, lang, isManualCommand: true);
     }
 
-    private void ParseUpdateDownloadFlags(string rawInput, out bool forceDownload, out bool fullImport)
+    private string NormalizeUpdateChannel(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return DefaultUpdateChannel;
+
+        string s = raw.Trim().ToLowerInvariant();
+        if (s == "dev" || s == "beta" || s == "develop" || s == "development" || s == "nightly")
+            return "dev";
+        if (s == "stable" || s == "release" || s == "releases" || s == "main")
+            return "stable";
+
+        return DefaultUpdateChannel;
+    }
+
+    private string GetActiveUpdateChannel()
+    {
+        BankheistSettings settings = GetLoadedSettings();
+        return NormalizeUpdateChannel(settings != null ? settings.UpdateChannel : DefaultUpdateChannel);
+    }
+
+    private void ParseUpdateDownloadFlags(string rawInput, out bool forceDownload, out bool fullImport, out string channelOverride)
     {
         forceDownload = false;
         fullImport = false;
+        channelOverride = "";
         if (string.IsNullOrWhiteSpace(rawInput))
             return;
 
@@ -776,14 +1026,253 @@ public class CPHInline
         for (int i = 0; i < parts.Length; i++)
         {
             string p = parts[i];
-            if (p == "force")
+            if (p == "force" || p == "rollback")
                 forceDownload = true;
             else if (p == "full" || p == "all" || p == "init" || p == "initial")
                 fullImport = true;
+            else if (p == "stable" || p == "main" || p == "release")
+                channelOverride = "stable";
+            else if (p == "dev" || p == "beta")
+                channelOverride = "dev";
         }
     }
 
-    private void HandleGetUpdateCommand(string usedCommand, string lang, bool forceDownload, bool fullImport = false)
+    private bool IsSafeCommitSha(string sha)
+    {
+        if (string.IsNullOrWhiteSpace(sha) || sha.Length > 64)
+            return false;
+        try { return StrictCommitShaRegex.IsMatch(sha); }
+        catch { return false; }
+    }
+
+    private bool IsSafeUpdateFolderName(string folderName)
+    {
+        if (string.IsNullOrWhiteSpace(folderName) || folderName.Length > 32)
+            return false;
+        try { return StrictUpdateFolderRegex.IsMatch(folderName); }
+        catch { return false; }
+    }
+
+    private UpdateCheckResult CheckUpdateStatusCore(string channelOverride = null)
+    {
+        string channel = string.IsNullOrWhiteSpace(channelOverride)
+            ? GetActiveUpdateChannel()
+            : NormalizeUpdateChannel(channelOverride);
+
+        CPH.SetGlobalVar(VarScriptVersion, ScriptVersion, true);
+        CPH.SetGlobalVar(VarUpdateChannel, channel, true);
+        CPH.SetGlobalVar(VarLastUpdateCheckIso, GetUtcNow().ToString("o", CultureInfo.InvariantCulture), true);
+
+        var result = new UpdateCheckResult
+        {
+            Success = false,
+            Channel = channel,
+            CurrentVersion = ScriptVersion,
+            RemoteVersion = ScriptVersion,
+            ReleaseUrl = channel == "dev" ? GitHubDevBranchUrl : GitHubReleasesFallbackUrl
+        };
+
+        try
+        {
+            if (channel == "dev")
+            {
+                string json = FetchLatestReleaseJson(GitHubDevCommitUrl, UpdateCheckTimeoutMs);
+                if (string.IsNullOrEmpty(json))
+                {
+                    result.Message = "Keine Antwort von GitHub (dev-Branch).";
+                    return result;
+                }
+
+                JObject obj = JObject.Parse(json);
+                string fullSha = obj["sha"] != null ? obj["sha"].ToString().Trim() : "";
+                if (!IsSafeCommitSha(fullSha))
+                {
+                    result.Message = "Ungültige Commit-SHA vom dev-Branch erhalten.";
+                    return result;
+                }
+
+                string shortSha = fullSha.Substring(0, 7).ToLowerInvariant();
+                string htmlUrl = ValidateReleaseUrl(obj["html_url"] != null ? obj["html_url"].ToString().Trim() : "");
+                if (htmlUrl == GitHubReleasesFallbackUrl)
+                    htmlUrl = GitHubDevBranchUrl;
+
+                string installedSha = GetGlobalStringRaw(VarInstalledDevSha).Trim().ToLowerInvariant();
+                bool isCurrentlyDev = ScriptVersion.IndexOf("-dev", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool updateAvailable = !isCurrentlyDev || string.IsNullOrEmpty(installedSha) || !string.Equals(installedSha, shortSha, StringComparison.OrdinalIgnoreCase);
+
+                CPH.SetGlobalVar(VarLatestDevSha, shortSha, true);
+                CPH.SetGlobalVar(VarLatestVersion, "dev-" + shortSha, true);
+                CPH.SetGlobalVar(VarUpdateAvailable, updateAvailable ? "true" : "false", true);
+
+                result.Success = true;
+                result.RemoteVersion = ScriptVersion + " (" + shortSha + ")";
+                result.TagOrRef = "dev";
+                result.FolderName = "dev-" + shortSha;
+                result.RemoteSha = shortSha;
+                result.UpdateAvailable = updateAvailable;
+                result.IsDowngrade = false;
+                result.ReleaseUrl = htmlUrl;
+                result.Message = updateAvailable
+                    ? $"Dev-Update verfügbar: v{ScriptVersion} ({shortSha})"
+                    : $"Dev-Branch aktuell (Commit {shortSha})";
+                return result;
+            }
+            else
+            {
+                string json = FetchLatestReleaseJson(GitHubLatestReleaseUrl, UpdateCheckTimeoutMs);
+                if (string.IsNullOrEmpty(json))
+                {
+                    result.Message = "Keine Antwort von GitHub (Stable Releases).";
+                    return result;
+                }
+
+                JObject obj = JObject.Parse(json);
+                string tagName = obj["tag_name"] != null ? obj["tag_name"].ToString().Trim() : "";
+                string releaseUrl = ValidateReleaseUrl(obj["html_url"] != null ? obj["html_url"].ToString().Trim() : "");
+                string cleanLatest = NormalizeVersionString(tagName);
+
+                if (!IsSafeTagName(tagName) || !IsSafeCleanVersion(cleanLatest))
+                {
+                    result.Message = "Ungültiger Release-Tag von GitHub erhalten.";
+                    return result;
+                }
+
+                bool isCurrentlyDev = ScriptVersion.IndexOf("-dev", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool updateAvailable = IsNewerVersion(ScriptVersion, cleanLatest);
+                bool isDowngrade = !updateAvailable && (isCurrentlyDev || IsNewerVersion(cleanLatest, ScriptVersion));
+
+                CPH.SetGlobalVar(VarLatestVersion, cleanLatest, true);
+                CPH.SetGlobalVar(VarUpdateAvailable, updateAvailable ? "true" : "false", true);
+
+                result.Success = true;
+                result.RemoteVersion = cleanLatest;
+                result.TagOrRef = tagName;
+                result.FolderName = cleanLatest;
+                result.UpdateAvailable = updateAvailable;
+                result.IsDowngrade = isDowngrade;
+                result.ReleaseUrl = releaseUrl;
+                result.Message = updateAvailable
+                    ? $"Stable-Update verfügbar: v{cleanLatest}"
+                    : (isDowngrade
+                        ? $"Aktuell auf v{ScriptVersion} (Stable Release: v{cleanLatest} — Rollback möglich)"
+                        : $"Aktuell (v{ScriptVersion}, Stable: v{cleanLatest})");
+                return result;
+            }
+        }
+        catch (Exception ex)
+        {
+            result.Message = "Update-Prüfung fehlgeschlagen: " + SanitizeLogText(ex.Message);
+            return result;
+        }
+    }
+
+    private UpdateDownloadResult DownloadUpdatePackageCore(string channelOverride, bool forceDownload, bool fullImport, bool allowDowngrade)
+    {
+        var dlResult = new UpdateDownloadResult
+        {
+            Success = false,
+            Channel = string.IsNullOrWhiteSpace(channelOverride) ? GetActiveUpdateChannel() : NormalizeUpdateChannel(channelOverride),
+            TargetVersion = ScriptVersion
+        };
+
+        UpdateCheckResult check = CheckUpdateStatusCore(dlResult.Channel);
+        if (!check.Success)
+        {
+            dlResult.Message = check.Message;
+            return dlResult;
+        }
+
+        dlResult.TargetVersion = check.RemoteVersion;
+        dlResult.ReleaseUrl = check.ReleaseUrl;
+
+        bool canProceed = check.UpdateAvailable || forceDownload || (allowDowngrade && check.IsDowngrade);
+        if (!canProceed)
+        {
+            dlResult.UpToDate = true;
+            dlResult.Message = check.Message;
+            return dlResult;
+        }
+
+        if (!IsSafeUpdateFolderName(check.FolderName))
+        {
+            dlResult.Message = "Ungültiger Zielordnername.";
+            return dlResult;
+        }
+
+        string targetFileKind = fullImport ? "import" : "update";
+        string rawUrl = string.Format(CultureInfo.InvariantCulture, GitHubRawFileUrlTemplate, Uri.EscapeDataString(check.TagOrRef), targetFileKind + ".sb");
+        string importContent = DownloadImportString(rawUrl, UpdateDownloadTimeoutMs);
+
+        if (string.IsNullOrEmpty(importContent) && !fullImport)
+        {
+            CPH.LogInfo($"[Bankheist] No update.sb found for {SanitizeLogText(check.TagOrRef)}, falling back to full import.sb.");
+            targetFileKind = "import";
+            rawUrl = string.Format(CultureInfo.InvariantCulture, GitHubRawFileUrlTemplate, Uri.EscapeDataString(check.TagOrRef), "import.sb");
+            importContent = DownloadImportString(rawUrl, UpdateDownloadTimeoutMs);
+        }
+
+        if (string.IsNullOrEmpty(importContent))
+        {
+            CPH.LogError($"[Bankheist] Failed to download {targetFileKind}.sb from {SanitizeLogText(rawUrl)}");
+            dlResult.Message = $"Download von {targetFileKind}.sb fehlgeschlagen.";
+            return dlResult;
+        }
+
+        importContent = importContent.Trim();
+        if (!ValidateStreamerBotImportPayload(importContent, out string validationError))
+        {
+            CPH.LogError($"[Bankheist] Downloaded {targetFileKind}.sb failed integrity check: {SanitizeLogText(validationError)}");
+            dlResult.Message = "Integritätsprüfung fehlgeschlagen: " + validationError;
+            return dlResult;
+        }
+
+        EnsurePluginDirectoryAndReadmeLink();
+
+        string updatesBaseDir = Path.GetFullPath(GetUpdateOutputDirectory());
+        string versionDir = Path.GetFullPath(GetUpdateVersionDirectory(check.FolderName));
+        string updatesBasePrefix = updatesBaseDir.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+            ? updatesBaseDir
+            : updatesBaseDir + Path.DirectorySeparatorChar;
+        if (!versionDir.StartsWith(updatesBasePrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            CPH.LogError("[Bankheist] Update download aborted: resolved version directory escaped updates directory.");
+            dlResult.Message = "Ungültiger Zielpfad (Path Traversal verhindert).";
+            return dlResult;
+        }
+
+        Directory.CreateDirectory(versionDir);
+        string fileName = targetFileKind == "update" ? "update.sb" : "import.sb";
+        string filePath = Path.GetFullPath(Path.Combine(versionDir, fileName));
+
+        string expectedPrefix = versionDir.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+            ? versionDir
+            : versionDir + Path.DirectorySeparatorChar;
+        if (!filePath.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            CPH.LogError("[Bankheist] Update download aborted: resolved path escaped version directory.");
+            dlResult.Message = "Ungültiger Dateipfad (Path Traversal verhindert).";
+            return dlResult;
+        }
+
+        File.WriteAllText(filePath, importContent, Encoding.ASCII);
+
+        if (check.Channel == "dev" && !string.IsNullOrEmpty(check.RemoteSha))
+            CPH.SetGlobalVar(VarInstalledDevSha, check.RemoteSha, true);
+
+        bool copiedToClipboard = TryCopyToClipboard(importContent);
+        CPH.LogInfo($"[Bankheist] Downloaded {check.RemoteVersion} ({check.Channel}) {targetFileKind}.sb to '{SanitizeLogText(filePath)}' (clipboard: {copiedToClipboard}).");
+
+        dlResult.Success = true;
+        dlResult.CopiedToClipboard = copiedToClipboard;
+        dlResult.FileKind = targetFileKind;
+        dlResult.FilePath = filePath;
+        dlResult.Message = copiedToClipboard
+            ? $"{fileName} ({check.RemoteVersion}) gespeichert & in die Zwischenablage kopiert! In Streamer.bot: Import → Strg+V → Overwrite Existing."
+            : $"{fileName} ({check.RemoteVersion}) gespeichert unter: {filePath}";
+        return dlResult;
+    }
+
+    private void HandleGetUpdateCommand(string usedCommand, string lang, bool forceDownload, bool fullImport = false, string channelOverride = "")
     {
         if (!HasBroadcasterPermission(out string userName))
         {
@@ -795,158 +1284,59 @@ public class CPHInline
             return;
         }
 
-        string cleanLatest = ScriptVersion;
-        try
+        string effectiveChannel = string.IsNullOrWhiteSpace(channelOverride)
+            ? GetActiveUpdateChannel()
+            : NormalizeUpdateChannel(channelOverride);
+
+        // If user explicitly requests 'stable' while running a dev build, allow rollback/downgrade automatically
+        bool allowDowngrade = forceDownload ||
+            (string.Equals(channelOverride, "stable", StringComparison.OrdinalIgnoreCase) &&
+             ScriptVersion.IndexOf("-dev", StringComparison.OrdinalIgnoreCase) >= 0);
+
+        // Persist channel switch if explicitly specified in command
+        if (!string.IsNullOrWhiteSpace(channelOverride))
         {
-            string json = FetchLatestReleaseJson(GitHubLatestReleaseUrl, UpdateCheckTimeoutMs);
-            if (string.IsNullOrEmpty(json))
+            BankheistSettings current = GetLoadedSettings().Clone();
+            if (!string.Equals(current.UpdateChannel, effectiveChannel, StringComparison.OrdinalIgnoreCase))
             {
-                CPH.LogWarn("[Bankheist] Update download aborted: could not query GitHub latest release.");
-                string msgCheckFailed = Msg("heistMsgUpdateCheckFailed", lang);
-                SafeSendMessage(
-                    msgCheckFailed
-                        .Replace("%currentVersion%", ScriptVersion)
-                        .Replace("%command%", usedCommand));
-                return;
+                current.UpdateChannel = effectiveChannel;
+                SaveSettingsWithBackup(current, false);
             }
-
-            JObject obj = JObject.Parse(json);
-            string tagName = obj["tag_name"] != null ? obj["tag_name"].ToString().Trim() : "";
-            string releaseUrl = ValidateReleaseUrl(obj["html_url"] != null ? obj["html_url"].ToString().Trim() : "");
-
-            cleanLatest = NormalizeVersionString(tagName);
-            if (!IsSafeTagName(tagName) || !IsSafeCleanVersion(cleanLatest))
-            {
-                CPH.LogWarn($"[Bankheist] Update download aborted: invalid tag_name '{SanitizeLogText(tagName)}'.");
-                string msgFailed = Msg("heistMsgUpdateDownloadFailed", lang);
-                SafeSendMessage(
-                    msgFailed
-                        .Replace("%latestVersion%", ScriptVersion)
-                        .Replace("%currentVersion%", ScriptVersion)
-                        .Replace("%command%", usedCommand));
-                return;
-            }
-
-            bool updateAvailable = IsNewerVersion(ScriptVersion, cleanLatest);
-            CPH.SetGlobalVar(VarScriptVersion, ScriptVersion, true);
-            CPH.SetGlobalVar(VarLatestVersion, cleanLatest, true);
-            CPH.SetGlobalVar(VarUpdateAvailable, updateAvailable ? "true" : "false", true);
-            CPH.SetGlobalVar(VarLastUpdateCheckIso, GetUtcNow().ToString("o", CultureInfo.InvariantCulture), true);
-
-            if (!updateAvailable && !forceDownload)
-            {
-                string msgUpToDate = Msg("heistMsgUpdateUpToDate", lang);
-                SafeSendMessage(
-                    msgUpToDate
-                        .Replace("%currentVersion%", ScriptVersion)
-                        .Replace("%latestVersion%", cleanLatest)
-                        .Replace("%url%", releaseUrl)
-                        .Replace("%command%", usedCommand));
-                return;
-            }
-
-            // Default: download Safe Core-Update (update.sb) that preserves user Settings/Triggers.
-            // Automatic fallback to full import.sb if release has no update.sb, or when 'full' is requested.
-            string targetFileKind = fullImport ? "import" : "update";
-            string rawUrl = string.Format(CultureInfo.InvariantCulture, GitHubRawFileUrlTemplate, Uri.EscapeDataString(tagName), targetFileKind + ".sb");
-            string importContent = DownloadImportString(rawUrl, UpdateDownloadTimeoutMs);
-
-            if (string.IsNullOrEmpty(importContent) && !fullImport)
-            {
-                CPH.LogInfo($"[Bankheist] No update.sb found for {SanitizeLogText(tagName)}, falling back to full import.sb.");
-                targetFileKind = "import";
-                rawUrl = string.Format(CultureInfo.InvariantCulture, GitHubRawFileUrlTemplate, Uri.EscapeDataString(tagName), "import.sb");
-                importContent = DownloadImportString(rawUrl, UpdateDownloadTimeoutMs);
-            }
-
-            if (string.IsNullOrEmpty(importContent))
-            {
-                CPH.LogError($"[Bankheist] Failed to download {targetFileKind}.sb from {SanitizeLogText(rawUrl)}");
-                string msgFailed = Msg("heistMsgUpdateDownloadFailed", lang);
-                SafeSendMessage(
-                    msgFailed
-                        .Replace("%latestVersion%", cleanLatest)
-                        .Replace("%currentVersion%", ScriptVersion)
-                        .Replace("%command%", usedCommand));
-                return;
-            }
-
-            importContent = importContent.Trim();
-            if (!ValidateStreamerBotImportPayload(importContent, out string validationError))
-            {
-                CPH.LogError($"[Bankheist] Downloaded {targetFileKind}.sb failed integrity check: {SanitizeLogText(validationError)}");
-                string msgFailed = Msg("heistMsgUpdateDownloadFailed", lang);
-                SafeSendMessage(
-                    msgFailed
-                        .Replace("%latestVersion%", cleanLatest)
-                        .Replace("%currentVersion%", ScriptVersion)
-                        .Replace("%command%", usedCommand));
-                return;
-            }
-
-            EnsurePluginDirectoryAndReadmeLink();
-
-            string updatesBaseDir = Path.GetFullPath(GetUpdateOutputDirectory());
-            string versionDir = Path.GetFullPath(GetUpdateVersionDirectory(cleanLatest));
-            string updatesBasePrefix = updatesBaseDir.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
-                ? updatesBaseDir
-                : updatesBaseDir + Path.DirectorySeparatorChar;
-            if (!versionDir.StartsWith(updatesBasePrefix, StringComparison.OrdinalIgnoreCase))
-            {
-                CPH.LogError("[Bankheist] Update download aborted: resolved version directory escaped updates directory.");
-                string msgFailed = Msg("heistMsgUpdateDownloadFailed", lang);
-                SafeSendMessage(
-                    msgFailed
-                        .Replace("%latestVersion%", cleanLatest)
-                        .Replace("%currentVersion%", ScriptVersion)
-                        .Replace("%command%", usedCommand));
-                return;
-            }
-
-            Directory.CreateDirectory(versionDir);
-            string fileName = targetFileKind == "update" ? "update.sb" : "import.sb";
-            string filePath = Path.GetFullPath(Path.Combine(versionDir, fileName));
-
-            string expectedPrefix = versionDir.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
-                ? versionDir
-                : versionDir + Path.DirectorySeparatorChar;
-            if (!filePath.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase))
-            {
-                CPH.LogError("[Bankheist] Update download aborted: resolved path escaped version directory.");
-                string msgFailed = Msg("heistMsgUpdateDownloadFailed", lang);
-                SafeSendMessage(
-                    msgFailed
-                        .Replace("%latestVersion%", cleanLatest)
-                        .Replace("%currentVersion%", ScriptVersion)
-                        .Replace("%command%", usedCommand));
-                return;
-            }
-
-            File.WriteAllText(filePath, importContent, Encoding.ASCII);
-
-            bool copiedToClipboard = TryCopyToClipboard(importContent);
-            CPH.LogInfo($"[Bankheist] Downloaded v{cleanLatest} {targetFileKind}.sb to '{SanitizeLogText(filePath)}' (clipboard: {copiedToClipboard}).");
-
-            string templateKey = copiedToClipboard ? "heistMsgUpdateDownloadSuccess" : "heistMsgUpdateDownloadFileOnly";
-            string msgResult = Msg(templateKey, lang);
-            SafeSendMessage(
-                msgResult
-                    .Replace("%latestVersion%", cleanLatest)
-                    .Replace("%currentVersion%", ScriptVersion)
-                    .Replace("%filePath%", FormatChatSafePath(filePath, false))
-                    .Replace("%url%", releaseUrl)
-                    .Replace("%command%", usedCommand));
         }
-        catch (Exception ex)
+
+        UpdateDownloadResult dl = DownloadUpdatePackageCore(effectiveChannel, forceDownload, fullImport, allowDowngrade);
+        if (dl.UpToDate)
         {
-            CPH.LogError($"[Bankheist] Update download error: {SanitizeLogText(ex.Message)}");
+            string msgUpToDate = Msg("heistMsgUpdateUpToDate", lang);
+            SafeSendMessage(
+                msgUpToDate
+                    .Replace("%currentVersion%", ScriptVersion)
+                    .Replace("%latestVersion%", dl.TargetVersion)
+                    .Replace("%url%", dl.ReleaseUrl ?? GitHubReleasesFallbackUrl)
+                    .Replace("%command%", usedCommand));
+            return;
+        }
+
+        if (!dl.Success)
+        {
             string msgFailed = Msg("heistMsgUpdateDownloadFailed", lang);
             SafeSendMessage(
                 msgFailed
-                    .Replace("%latestVersion%", cleanLatest)
+                    .Replace("%latestVersion%", dl.TargetVersion ?? ScriptVersion)
                     .Replace("%currentVersion%", ScriptVersion)
                     .Replace("%command%", usedCommand));
+            return;
         }
+
+        string templateKey = dl.CopiedToClipboard ? "heistMsgUpdateDownloadSuccess" : "heistMsgUpdateDownloadFileOnly";
+        string msgResult = Msg(templateKey, lang);
+        SafeSendMessage(
+            msgResult
+                .Replace("%latestVersion%", dl.TargetVersion)
+                .Replace("%currentVersion%", ScriptVersion)
+                .Replace("%filePath%", FormatChatSafePath(dl.FilePath, false))
+                .Replace("%url%", dl.ReleaseUrl ?? GitHubReleasesFallbackUrl)
+                .Replace("%command%", usedCommand));
     }
 
     private void TryRunScheduledUpdateCheck(string usedCommand, string lang)
@@ -973,89 +1363,48 @@ public class CPHInline
 
     private void RunUpdateCheck(string usedCommand, string lang, bool isManualCommand)
     {
-        CPH.SetGlobalVar(VarScriptVersion, ScriptVersion, true);
-        CPH.SetGlobalVar(VarLastUpdateCheckIso, GetUtcNow().ToString("o", CultureInfo.InvariantCulture), true);
-
-        try
+        UpdateCheckResult check = CheckUpdateStatusCore();
+        if (!check.Success)
         {
-            string json = FetchLatestReleaseJson(GitHubLatestReleaseUrl, UpdateCheckTimeoutMs);
-            if (string.IsNullOrEmpty(json))
-            {
-                CPH.LogWarn($"[Bankheist] Update check failed (no response from GitHub). Current version: v{ScriptVersion}");
-                if (isManualCommand)
-                {
-                    string msgFailed = Msg("heistMsgUpdateCheckFailed", lang);
-                    SafeSendMessage(
-                        msgFailed
-                            .Replace("%currentVersion%", ScriptVersion)
-                            .Replace("%command%", usedCommand));
-                }
-                return;
-            }
-
-            JObject obj = JObject.Parse(json);
-            string tagName = obj["tag_name"] != null ? obj["tag_name"].ToString().Trim() : "";
-            string releaseUrl = ValidateReleaseUrl(obj["html_url"] != null ? obj["html_url"].ToString().Trim() : "");
-            string cleanLatest = NormalizeVersionString(tagName);
-
-            if (!IsSafeCleanVersion(cleanLatest))
-            {
-                CPH.LogWarn($"[Bankheist] Update check returned invalid tag_name '{SanitizeLogText(tagName)}'. Current version: v{ScriptVersion}");
-                if (isManualCommand)
-                {
-                    string msgFailed = Msg("heistMsgUpdateCheckFailed", lang);
-                    SafeSendMessage(
-                        msgFailed
-                            .Replace("%currentVersion%", ScriptVersion)
-                            .Replace("%command%", usedCommand));
-                }
-                return;
-            }
-
-            bool updateAvailable = IsNewerVersion(ScriptVersion, cleanLatest);
-            CPH.SetGlobalVar(VarLatestVersion, cleanLatest, true);
-            CPH.SetGlobalVar(VarUpdateAvailable, updateAvailable ? "true" : "false", true);
-
-            if (updateAvailable)
-            {
-                CPH.LogWarn($"[Bankheist] Update available! Current: v{ScriptVersion} -> Latest: v{cleanLatest} | {releaseUrl}");
-
-                bool notifyChat = isManualCommand || IsConfigBoolTrue("heistUpdateNotifyChat", true);
-                if (notifyChat)
-                {
-                    string msgUpdate = Msg("heistMsgUpdateAvailable", lang);
-                    SafeSendMessage(
-                        msgUpdate
-                            .Replace("%currentVersion%", ScriptVersion)
-                            .Replace("%latestVersion%", cleanLatest)
-                            .Replace("%url%", releaseUrl)
-                            .Replace("%command%", usedCommand));
-                }
-            }
-            else
-            {
-                CPH.LogInfo($"[Bankheist] Up to date (v{ScriptVersion}, latest release: v{cleanLatest}).");
-                if (isManualCommand)
-                {
-                    string msgUpToDate = Msg("heistMsgUpdateUpToDate", lang);
-                    SafeSendMessage(
-                        msgUpToDate
-                            .Replace("%currentVersion%", ScriptVersion)
-                            .Replace("%latestVersion%", cleanLatest)
-                            .Replace("%url%", releaseUrl)
-                            .Replace("%command%", usedCommand));
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            CPH.LogWarn($"[Bankheist] Update check failed: {SanitizeLogText(ex.Message)}");
+            CPH.LogWarn($"[Bankheist] Update check failed ({check.Channel}): {SanitizeLogText(check.Message)}");
             if (isManualCommand)
             {
                 string msgFailed = Msg("heistMsgUpdateCheckFailed", lang);
                 SafeSendMessage(
                     msgFailed
                         .Replace("%currentVersion%", ScriptVersion)
+                        .Replace("%command%", usedCommand));
+            }
+            return;
+        }
+
+        if (check.UpdateAvailable)
+        {
+            CPH.LogWarn($"[Bankheist] Update available ({check.Channel})! Current: v{ScriptVersion} -> Latest: {check.RemoteVersion} | {check.ReleaseUrl}");
+
+            bool notifyChat = isManualCommand || IsConfigBoolTrue("heistUpdateNotifyChat", true);
+            if (notifyChat)
+            {
+                string msgUpdate = Msg("heistMsgUpdateAvailable", lang);
+                SafeSendMessage(
+                    msgUpdate
+                        .Replace("%currentVersion%", ScriptVersion)
+                        .Replace("%latestVersion%", check.RemoteVersion)
+                        .Replace("%url%", check.ReleaseUrl)
+                        .Replace("%command%", usedCommand));
+            }
+        }
+        else
+        {
+            CPH.LogInfo($"[Bankheist] Up to date ({check.Channel}, v{ScriptVersion}, remote: {check.RemoteVersion}).");
+            if (isManualCommand)
+            {
+                string msgUpToDate = Msg("heistMsgUpdateUpToDate", lang);
+                SafeSendMessage(
+                    msgUpToDate
+                        .Replace("%currentVersion%", ScriptVersion)
+                        .Replace("%latestVersion%", check.RemoteVersion)
+                        .Replace("%url%", check.ReleaseUrl)
                         .Replace("%command%", usedCommand));
             }
         }
@@ -1089,14 +1438,30 @@ public class CPHInline
         return Path.Combine(GetPluginRootDirectory(), PluginUpdatesFolderName);
     }
 
-    protected virtual string GetUpdateVersionDirectory(string cleanVersion)
+    protected virtual string GetUpdateVersionDirectory(string folderName)
     {
-        return Path.Combine(Path.Combine(GetUpdateOutputDirectory(), PluginUpdatesVersionFolderName), cleanVersion);
+        // Flat standard path: plugins\sbot_bankheist\updates\<ver|dev-sha>\
+        return Path.Combine(GetUpdateOutputDirectory(), folderName);
     }
 
     protected virtual string GetDataDirectory()
     {
         return Path.Combine(GetPluginRootDirectory(), PluginDataFolderName);
+    }
+
+    protected virtual string GetSettingsFilePath()
+    {
+        return Path.Combine(GetDataDirectory(), PluginSettingsFileName);
+    }
+
+    protected virtual string GetBackupsDirectory()
+    {
+        return Path.Combine(GetDataDirectory(), PluginBackupsFolderName);
+    }
+
+    protected virtual string GetStreamElementsJwtFilePath()
+    {
+        return Path.Combine(GetDataDirectory(), StreamElementsJwtFileName);
     }
 
     private void EnsurePluginDirectoryAndReadmeLink()
@@ -1737,18 +2102,6 @@ public class CPHInline
         GetConfigString("heistUpdateNotifyChat", "true");
         CPH.SetGlobalVar(VarScriptVersion, ScriptVersion, true);
 
-        foreach (string key in MessageKeys)
-        {
-            string existingVal = GetOptionalConfigString(key);
-            if (string.IsNullOrEmpty(existingVal))
-            {
-                string fallbackLang = (lang == "custom") ? "de" : lang;
-                string defaultText = GetBuiltInMessage(key, fallbackLang);
-                if (!string.IsNullOrEmpty(defaultText))
-                    CPH.SetGlobalVar(key, defaultText, true);
-            }
-        }
-
         ClearLobbyState();
         lock (StateLock)
         {
@@ -1960,21 +2313,17 @@ public class CPHInline
     // =========================================================================
     private string GetPointsSystem()
     {
+        BankheistSettings settings = GetLoadedSettings();
+        if (settings != null && !string.IsNullOrEmpty(settings.PointsSystem))
+            return NormalizePointsSystem(settings.PointsSystem);
+
         string argSystem = GetArgString("heistPointsSystem");
         string globalSystem = GetGlobalStringRaw("heistPointsSystem");
-        DebugLog($"PointsSystem lookup: arg='{argSystem}', global='{globalSystem}'.");
-
         if (!string.IsNullOrEmpty(argSystem))
-        {
-            string normalizedArg = NormalizePointsSystem(argSystem);
-            CPH.SetGlobalVar("heistPointsSystem", normalizedArg, true);
-            return normalizedArg;
-        }
-
+            return NormalizePointsSystem(argSystem);
         if (!string.IsNullOrEmpty(globalSystem))
             return NormalizePointsSystem(globalSystem);
 
-        CPH.SetGlobalVar("heistPointsSystem", "streamerbot", true);
         return "streamerbot";
     }
 
@@ -2088,7 +2437,7 @@ public class CPHInline
     private long GetStreamElementsPoints(string userName)
     {
         string channelId = GetConfigString("heistStreamElementsChannelId", "").Trim();
-        string jwt = GetConfigString("heistStreamElementsJwt", "").Trim();
+        string jwt = GetStreamElementsJwt();
         string user = NormalizeApiUserName(userName);
 
         if (string.IsNullOrEmpty(channelId) || string.IsNullOrEmpty(jwt) || string.IsNullOrEmpty(user))
@@ -2108,7 +2457,7 @@ public class CPHInline
     private bool StreamElementsAdjustPoints(string userName, long delta)
     {
         string channelId = GetConfigString("heistStreamElementsChannelId", "").Trim();
-        string jwt = GetConfigString("heistStreamElementsJwt", "").Trim();
+        string jwt = GetStreamElementsJwt();
         string user = NormalizeApiUserName(userName);
 
         if (string.IsNullOrEmpty(channelId) || string.IsNullOrEmpty(jwt) || string.IsNullOrEmpty(user))
@@ -2262,24 +2611,27 @@ public class CPHInline
     // =========================================================================
     private string GetLanguage()
     {
+        BankheistSettings settings = GetLoadedSettings();
+        if (settings != null && !string.IsNullOrEmpty(settings.Language))
+            return NormalizeLanguage(settings.Language);
+
         string argLang = GetArgString("heistLanguage");
         if (!string.IsNullOrEmpty(argLang))
-        {
-            string normalizedArg = NormalizeLanguage(argLang);
-            CPH.SetGlobalVar("heistLanguage", normalizedArg, true);
-            return normalizedArg;
-        }
+            return NormalizeLanguage(argLang);
 
         string globalLang = GetGlobalStringRaw("heistLanguage");
         if (!string.IsNullOrEmpty(globalLang))
             return NormalizeLanguage(globalLang);
 
-        CPH.SetGlobalVar("heistLanguage", "de", true);
         return "de";
     }
 
     private string GetStoredLanguageFast()
     {
+        BankheistSettings settings = GetLoadedSettings();
+        if (settings != null && !string.IsNullOrEmpty(settings.Language))
+            return NormalizeLanguage(settings.Language);
+
         string globalLang = GetGlobalStringRaw("heistLanguage");
         return !string.IsNullOrEmpty(globalLang) ? NormalizeLanguage(globalLang) : "de";
     }
@@ -3093,12 +3445,13 @@ public class CPHInline
     {
         try
         {
+            BankheistSettings s = GetLoadedSettings();
+            if (s != null && TryGetSettingValue(s, key, out string jsonVal))
+                return jsonVal ?? "";
+
             string argVal = GetArgString(key);
             if (!string.IsNullOrEmpty(argVal))
-            {
-                CPH.SetGlobalVar(key, argVal, true);
                 return argVal;
-            }
 
             string globalVal = GetGlobalStringRaw(key);
             if (!string.IsNullOrEmpty(globalVal))
@@ -3116,18 +3469,18 @@ public class CPHInline
     {
         try
         {
+            BankheistSettings s = GetLoadedSettings();
+            if (s != null && TryGetSettingValue(s, key, out string jsonVal))
+                return jsonVal ?? defaultValue;
+
             string argVal = GetArgString(key);
             if (!string.IsNullOrEmpty(argVal))
-            {
-                CPH.SetGlobalVar(key, argVal, true);
                 return argVal;
-            }
 
             string globalVal = GetGlobalStringRaw(key);
             if (!string.IsNullOrEmpty(globalVal))
                 return globalVal;
 
-            CPH.SetGlobalVar(key, defaultValue, true);
             return defaultValue;
         }
         catch (Exception ex)
@@ -3141,23 +3494,18 @@ public class CPHInline
     {
         try
         {
-            string argVal = GetArgString(key);
-            if (!string.IsNullOrEmpty(argVal))
-            {
-                if (TryConvertToLong(argVal, out long parsedArg))
-                {
-                    CPH.SetGlobalVar(key, parsedArg, true);
-                    return parsedArg;
-                }
+            BankheistSettings s = GetLoadedSettings();
+            if (s != null && TryGetSettingValue(s, key, out string jsonVal) && TryConvertToLong(jsonVal, out long parsedJson))
+                return parsedJson;
 
-                CPH.LogWarn($"[Bankheist] Invalid long argument '{key}'='{argVal}', falling back.");
-            }
+            string argVal = GetArgString(key);
+            if (!string.IsNullOrEmpty(argVal) && TryConvertToLong(argVal, out long parsedArg))
+                return parsedArg;
 
             string raw = GetGlobalStringRaw(key);
             if (!string.IsNullOrEmpty(raw) && TryConvertToLong(raw, out long parsedGlobal))
                 return parsedGlobal;
 
-            CPH.SetGlobalVar(key, defaultValue, true);
             return defaultValue;
         }
         catch (Exception ex)
@@ -3171,23 +3519,18 @@ public class CPHInline
     {
         try
         {
-            string argVal = GetArgString(key);
-            if (!string.IsNullOrEmpty(argVal))
-            {
-                if (TryConvertToInt(argVal, out int parsedArg))
-                {
-                    CPH.SetGlobalVar(key, parsedArg, true);
-                    return parsedArg;
-                }
+            BankheistSettings s = GetLoadedSettings();
+            if (s != null && TryGetSettingValue(s, key, out string jsonVal) && TryConvertToInt(jsonVal, out int parsedJson))
+                return parsedJson;
 
-                CPH.LogWarn($"[Bankheist] Invalid int argument '{key}'='{argVal}', falling back.");
-            }
+            string argVal = GetArgString(key);
+            if (!string.IsNullOrEmpty(argVal) && TryConvertToInt(argVal, out int parsedArg))
+                return parsedArg;
 
             string raw = GetGlobalStringRaw(key);
             if (!string.IsNullOrEmpty(raw) && TryConvertToInt(raw, out int parsedGlobal))
                 return parsedGlobal;
 
-            CPH.SetGlobalVar(key, defaultValue, true);
             return defaultValue;
         }
         catch (Exception ex)
@@ -3201,23 +3544,18 @@ public class CPHInline
     {
         try
         {
-            string argVal = GetArgString(key);
-            if (!string.IsNullOrEmpty(argVal))
-            {
-                if (TryConvertToDouble(argVal, out double parsedArg))
-                {
-                    CPH.SetGlobalVar(key, parsedArg.ToString(CultureInfo.InvariantCulture), true);
-                    return parsedArg;
-                }
+            BankheistSettings s = GetLoadedSettings();
+            if (s != null && TryGetSettingValue(s, key, out string jsonVal) && TryConvertToDouble(jsonVal, out double parsedJson))
+                return parsedJson;
 
-                CPH.LogWarn($"[Bankheist] Invalid double argument '{key}'='{argVal}', falling back.");
-            }
+            string argVal = GetArgString(key);
+            if (!string.IsNullOrEmpty(argVal) && TryConvertToDouble(argVal, out double parsedArg))
+                return parsedArg;
 
             string raw = GetGlobalStringRaw(key);
             if (!string.IsNullOrEmpty(raw) && TryConvertToDouble(raw, out double parsedGlobal))
                 return parsedGlobal;
 
-            CPH.SetGlobalVar(key, defaultValue.ToString(CultureInfo.InvariantCulture), true);
             return defaultValue;
         }
         catch (Exception ex)
@@ -3330,5 +3668,2951 @@ public class CPHInline
 
         string str = CleanNumericString(raw).Replace(',', '.');
         return double.TryParse(str, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+    }
+
+    // =========================================================================
+    // V3.0 JSON SETTINGS ENGINE, BACKUPS, MIGRATION & SEPARATE JWT SECRET
+    // =========================================================================
+    private bool TryGetSettingValue(BankheistSettings s, string key, out string value)
+    {
+        value = null;
+        if (s == null || string.IsNullOrEmpty(key))
+            return false;
+
+        switch (key)
+        {
+            case "heistPointsSystem": value = NormalizePointsSystem(s.PointsSystem); return true;
+            case "heistPointsVariable": value = string.IsNullOrWhiteSpace(s.PointsVariable) ? "points" : s.PointsVariable.Trim(); return true;
+            case "heistDefaultPoints": value = Math.Max(0, s.DefaultPoints).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistStreamElementsChannelId": value = (s.StreamElementsChannelId ?? "").Trim(); return true;
+            case "heistPointsApiTimeoutMs": value = Math.Max(1000, s.PointsApiTimeoutMs).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistWordPoints": value = (s.WordPoints ?? "").Trim(); return true;
+            case "heistMinBet": value = Math.Max(1, s.MinBet).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistMaxBet": value = Math.Max(Math.Max(1, s.MinBet), s.MaxBet).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistMinParticipants": value = Math.Max(1, s.MinParticipants).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistWinMultiplier": value = (s.WinMultiplier > 0 ? s.WinMultiplier : 1.8).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistJoinTime": value = Math.Max(1, s.JoinTime).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistCooldown": value = Math.Max(0, s.Cooldown).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistChanceBroadcaster": value = ClampPercentage(s.ChanceBroadcaster).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistChanceMod": value = ClampPercentage(s.ChanceMod).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistChanceVip": value = ClampPercentage(s.ChanceVip).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistChanceUser": value = ClampPercentage(s.ChanceUser).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistJoinTimerId": value = (s.JoinTimerId ?? "").Trim(); return true;
+            case "heistCooldownTimerId": value = (s.CooldownTimerId ?? "").Trim(); return true;
+            case "heistDebugApiErrors": value = s.DebugApiErrors ? "true" : "false"; return true;
+            case "heistLanguage": value = NormalizeLanguage(s.Language); return true;
+            case "heistUpdateChannel": value = NormalizeUpdateChannel(s.UpdateChannel); return true;
+            case "heistCheckForUpdates": value = s.CheckForUpdates ? "true" : "false"; return true;
+            case "heistUpdateNotifyChat": value = s.UpdateNotifyChat ? "true" : "false"; return true;
+        }
+
+        if (s.CustomMessages != null && s.CustomMessages.TryGetValue(key, out string customMsg))
+        {
+            value = customMsg ?? "";
+            return true;
+        }
+
+        return false;
+    }
+
+    private BankheistSettings GetLoadedSettings()
+    {
+        string path = GetSettingsFilePath();
+        lock (SettingsLock)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    DateTime writeUtc = File.GetLastWriteTimeUtc(path);
+                    if (CachedSettings != null &&
+                        string.Equals(CachedSettingsPath, path, StringComparison.OrdinalIgnoreCase) &&
+                        CachedSettingsWriteUtc == writeUtc)
+                    {
+                        return CachedSettings;
+                    }
+
+                    string json = File.ReadAllText(path, Encoding.UTF8);
+                    BankheistSettings loaded = JsonConvert.DeserializeObject<BankheistSettings>(json);
+                    loaded = NormalizeSettings(loaded);
+                    CachedSettings = loaded;
+                    CachedSettingsWriteUtc = writeUtc;
+                    CachedSettingsPath = path;
+                    return CachedSettings;
+                }
+            }
+            catch (Exception ex)
+            {
+                CPH.LogWarn($"[Bankheist] Could not load settings.json: {SanitizeLogText(ex.Message)}");
+            }
+
+            // First run on v3.0: migrate existing v2.5.1 settings if available, or initialize defaults
+            BankheistSettings migrated = BuildSettingsFromLegacyState();
+            SaveSettingsWithBackupInternal(migrated, false);
+            return CachedSettings;
+        }
+    }
+
+    private BankheistSettings NormalizeSettings(BankheistSettings s)
+    {
+        BankheistSettings def = BankheistSettings.CreateDefaults();
+        if (s == null)
+            return def;
+
+        s.SchemaVersion = 1;
+        s.PointsSystem = NormalizePointsSystem(s.PointsSystem);
+        s.PointsVariable = string.IsNullOrWhiteSpace(s.PointsVariable) ? def.PointsVariable : s.PointsVariable.Trim();
+        s.DefaultPoints = Math.Max(0, s.DefaultPoints);
+        s.StreamElementsChannelId = (s.StreamElementsChannelId ?? "").Trim();
+        s.PointsApiTimeoutMs = s.PointsApiTimeoutMs < 1000 ? def.PointsApiTimeoutMs : s.PointsApiTimeoutMs;
+        s.WordPoints = (s.WordPoints ?? "").Trim();
+
+        s.MinBet = Math.Max(1, s.MinBet);
+        s.MaxBet = Math.Max(s.MinBet, s.MaxBet);
+        s.MinParticipants = Math.Max(1, s.MinParticipants);
+        s.WinMultiplier = s.WinMultiplier > 0 ? s.WinMultiplier : def.WinMultiplier;
+        s.JoinTime = Math.Max(1, s.JoinTime);
+        s.Cooldown = Math.Max(0, s.Cooldown);
+
+        s.ChanceBroadcaster = ClampPercentage(s.ChanceBroadcaster);
+        s.ChanceMod = ClampPercentage(s.ChanceMod);
+        s.ChanceVip = ClampPercentage(s.ChanceVip);
+        s.ChanceUser = ClampPercentage(s.ChanceUser);
+
+        s.JoinTimerId = string.IsNullOrWhiteSpace(s.JoinTimerId) ? def.JoinTimerId : s.JoinTimerId.Trim();
+        s.CooldownTimerId = string.IsNullOrWhiteSpace(s.CooldownTimerId) ? def.CooldownTimerId : s.CooldownTimerId.Trim();
+
+        s.Language = NormalizeLanguage(s.Language);
+        s.UpdateChannel = NormalizeUpdateChannel(s.UpdateChannel);
+
+        var cleanMsgs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (s.CustomMessages != null)
+        {
+            foreach (var kvp in s.CustomMessages)
+            {
+                if (!string.IsNullOrWhiteSpace(kvp.Key) && kvp.Value != null)
+                    cleanMsgs[kvp.Key] = kvp.Value;
+            }
+        }
+        s.CustomMessages = cleanMsgs;
+        return s;
+    }
+
+    private string ReadLegacyString(string key, string fallback)
+    {
+        string arg = GetArgString(key);
+        if (!string.IsNullOrEmpty(arg))
+            return arg;
+        string glob = GetGlobalStringRaw(key);
+        if (!string.IsNullOrEmpty(glob))
+            return glob;
+        return fallback;
+    }
+
+    private BankheistSettings BuildSettingsFromLegacyState()
+    {
+        BankheistSettings s = BankheistSettings.CreateDefaults();
+
+        s.PointsSystem = NormalizePointsSystem(ReadLegacyString("heistPointsSystem", s.PointsSystem));
+        s.PointsVariable = ReadLegacyString("heistPointsVariable", s.PointsVariable);
+        if (TryConvertToLong(ReadLegacyString("heistDefaultPoints", ""), out long defPts)) s.DefaultPoints = defPts;
+        s.StreamElementsChannelId = ReadLegacyString("heistStreamElementsChannelId", s.StreamElementsChannelId);
+        if (TryConvertToInt(ReadLegacyString("heistPointsApiTimeoutMs", ""), out int apiTimeout)) s.PointsApiTimeoutMs = apiTimeout;
+
+        string legacyWord = ReadLegacyString("heistWordPoints", null);
+        if (legacyWord != null) s.WordPoints = legacyWord;
+
+        if (TryConvertToLong(ReadLegacyString("heistMinBet", ""), out long minBet)) s.MinBet = minBet;
+        if (TryConvertToLong(ReadLegacyString("heistMaxBet", ""), out long maxBet)) s.MaxBet = maxBet;
+        if (TryConvertToInt(ReadLegacyString("heistMinParticipants", ""), out int minP)) s.MinParticipants = minP;
+        if (TryConvertToDouble(ReadLegacyString("heistWinMultiplier", ""), out double mult)) s.WinMultiplier = mult;
+        if (TryConvertToInt(ReadLegacyString("heistJoinTime", ""), out int joinT)) s.JoinTime = joinT;
+        if (TryConvertToInt(ReadLegacyString("heistCooldown", ""), out int cd)) s.Cooldown = cd;
+
+        if (TryConvertToInt(ReadLegacyString("heistChanceBroadcaster", ""), out int cBc)) s.ChanceBroadcaster = cBc;
+        if (TryConvertToInt(ReadLegacyString("heistChanceMod", ""), out int cMod)) s.ChanceMod = cMod;
+        if (TryConvertToInt(ReadLegacyString("heistChanceVip", ""), out int cVip)) s.ChanceVip = cVip;
+        if (TryConvertToInt(ReadLegacyString("heistChanceUser", ""), out int cUsr)) s.ChanceUser = cUsr;
+
+        string legacyJoinTimer = ReadLegacyString("heistJoinTimerId", "");
+        if (!string.IsNullOrWhiteSpace(legacyJoinTimer)) s.JoinTimerId = legacyJoinTimer.Trim();
+        string legacyCdTimer = ReadLegacyString("heistCooldownTimerId", "");
+        if (!string.IsNullOrWhiteSpace(legacyCdTimer)) s.CooldownTimerId = legacyCdTimer.Trim();
+
+        string dbg = ReadLegacyString("heistDebugApiErrors", "").Trim().ToLowerInvariant();
+        if (dbg == "true" || dbg == "1") s.DebugApiErrors = true;
+        else if (dbg == "false" || dbg == "0") s.DebugApiErrors = false;
+
+        string chkUpd = ReadLegacyString("heistCheckForUpdates", "").Trim().ToLowerInvariant();
+        if (chkUpd == "true" || chkUpd == "1") s.CheckForUpdates = true;
+        else if (chkUpd == "false" || chkUpd == "0") s.CheckForUpdates = false;
+
+        string notifyUpd = ReadLegacyString("heistUpdateNotifyChat", "").Trim().ToLowerInvariant();
+        if (notifyUpd == "true" || notifyUpd == "1") s.UpdateNotifyChat = true;
+        else if (notifyUpd == "false" || notifyUpd == "0") s.UpdateNotifyChat = false;
+
+        s.Language = NormalizeLanguage(ReadLegacyString("heistLanguage", s.Language));
+        s.UpdateChannel = NormalizeUpdateChannel(ReadLegacyString(VarUpdateChannel, s.UpdateChannel));
+
+        foreach (string key in MessageKeys)
+        {
+            string val = ReadLegacyString(key, "");
+            if (!string.IsNullOrEmpty(val))
+                s.CustomMessages[key] = val;
+        }
+
+        // Migrate legacy StreamElements JWT into separate local secret file if not yet present
+        string legacyJwt = ReadLegacyString("heistStreamElementsJwt", "").Trim();
+        if (!string.IsNullOrEmpty(legacyJwt) && string.IsNullOrEmpty(ReadStreamElementsJwtFileOnly()))
+        {
+            SaveStreamElementsJwt(legacyJwt);
+        }
+
+        return NormalizeSettings(s);
+    }
+
+    private bool SaveSettingsWithBackup(BankheistSettings settings, bool createBackup = true)
+    {
+        lock (SettingsLock)
+        {
+            return SaveSettingsWithBackupInternal(settings, createBackup);
+        }
+    }
+
+    private bool SaveSettingsWithBackupInternal(BankheistSettings settings, bool createBackup)
+    {
+        try
+        {
+            EnsurePluginDirectoryAndReadmeLink();
+            BankheistSettings normalized = NormalizeSettings(settings);
+
+            string dataDir = GetDataDirectory();
+            Directory.CreateDirectory(dataDir);
+            string path = GetSettingsFilePath();
+
+            if (createBackup && File.Exists(path))
+            {
+                try
+                {
+                    string backupsDir = GetBackupsDirectory();
+                    Directory.CreateDirectory(backupsDir);
+                    string stamp = GetUtcNow().ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+                    string backupFile = Path.Combine(backupsDir, "settings_" + stamp + ".json");
+                    File.Copy(path, backupFile, true);
+                    PruneOldBackups(backupsDir, MaxSettingsBackups);
+                }
+                catch (Exception bakEx)
+                {
+                    CPH.LogWarn($"[Bankheist] Backup creation warning: {SanitizeLogText(bakEx.Message)}");
+                }
+            }
+
+            string json = JsonConvert.SerializeObject(normalized, Formatting.Indented);
+            string tmpPath = path + ".tmp";
+            File.WriteAllText(tmpPath, json, new UTF8Encoding(false));
+            if (File.Exists(path))
+                File.Delete(path);
+            File.Move(tmpPath, path);
+
+            CachedSettings = normalized;
+            CachedSettingsPath = path;
+            CachedSettingsWriteUtc = File.GetLastWriteTimeUtc(path);
+
+            CPH.SetGlobalVar(VarUpdateChannel, normalized.UpdateChannel, true);
+            CPH.SetGlobalVar("heistLanguage", normalized.Language, true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            CPH.LogError($"[Bankheist] Failed to save settings.json: {SanitizeLogText(ex.Message)}");
+            return false;
+        }
+    }
+
+    private void PruneOldBackups(string backupsDir, int keepCount)
+    {
+        try
+        {
+            string[] files = Directory.GetFiles(backupsDir, "settings_*.json");
+            if (files.Length <= keepCount)
+                return;
+
+            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+            int toDelete = files.Length - keepCount;
+            for (int i = 0; i < toDelete; i++)
+            {
+                try { File.Delete(files[i]); } catch { }
+            }
+        }
+        catch { }
+    }
+
+    private string ReadStreamElementsJwtFileOnly()
+    {
+        try
+        {
+            string jwtPath = GetStreamElementsJwtFilePath();
+            if (!string.IsNullOrEmpty(jwtPath) && File.Exists(jwtPath))
+            {
+                string raw = File.ReadAllText(jwtPath, Encoding.UTF8);
+                return StripControlChars(raw).Trim();
+            }
+        }
+        catch { }
+        return "";
+    }
+
+    private string GetStreamElementsJwt()
+    {
+        string fileJwt = ReadStreamElementsJwtFileOnly();
+        if (!string.IsNullOrEmpty(fileJwt))
+            return fileJwt;
+
+        // Fallback to legacy v2.5.1 argument/global if user hasn't saved via GUI yet
+        return ReadLegacyString("heistStreamElementsJwt", "").Trim();
+    }
+
+    private void SaveStreamElementsJwt(string jwt)
+    {
+        try
+        {
+            string dataDir = GetDataDirectory();
+            Directory.CreateDirectory(dataDir);
+            string jwtPath = GetStreamElementsJwtFilePath();
+            string cleaned = StripControlChars(jwt ?? "").Trim();
+
+            if (string.IsNullOrEmpty(cleaned))
+            {
+                if (File.Exists(jwtPath))
+                    File.Delete(jwtPath);
+            }
+            else
+            {
+                File.WriteAllText(jwtPath, cleaned, new UTF8Encoding(false));
+            }
+        }
+        catch (Exception ex)
+        {
+            CPH.LogWarn($"[Bankheist] Could not save StreamElements JWT file: {SanitizeLogText(ex.Message)}");
+        }
+    }
+
+    private bool HasLegacySettings()
+    {
+        string[] legacyKeys = new string[]
+        {
+            "heistPointsSystem", "heistPointsVariable", "heistDefaultPoints",
+            "heistMinBet", "heistMaxBet", "heistMinParticipants", "heistWinMultiplier",
+            "heistJoinTime", "heistCooldown",
+            "heistChanceBroadcaster", "heistChanceMod", "heistChanceVip", "heistChanceUser",
+            "heistStreamElementsChannelId", "heistStreamElementsJwt",
+            "heistPointsApiTimeoutMs", "heistWordPoints"
+        };
+
+        for (int i = 0; i < legacyKeys.Length; i++)
+        {
+            if (!string.IsNullOrEmpty(GetArgString(legacyKeys[i])) ||
+                !string.IsNullOrEmpty(GetGlobalStringRaw(legacyKeys[i])))
+            {
+                return true;
+            }
+        }
+
+        for (int i = 0; i < MessageKeys.Length; i++)
+        {
+            string key = MessageKeys[i];
+            if (!string.IsNullOrEmpty(GetArgString(key)))
+                return true;
+
+            string globalMsg = GetGlobalStringRaw(key);
+            if (!string.IsNullOrEmpty(globalMsg) && !IsBuiltInDefaultMessage(key, globalMsg))
+                return true;
+        }
+
+        return false;
+    }
+
+    private bool IsBuiltInDefaultMessage(string key, string value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return true;
+
+        string[] langs = new string[] { "de", "en", "fr", "es", "it", "pt", "pl", "nl" };
+        for (int i = 0; i < langs.Length; i++)
+        {
+            if (string.Equals(value, GetBuiltInMessage(key, langs[i]), StringComparison.Ordinal))
+                return true;
+        }
+
+        return false;
+    }
+
+    private string AbortLobbyAndRefundInternal()
+    {
+        bool wasActive = CPH.GetGlobalVar<bool>(VarHeistActive, false);
+        string pointsVariable = GetConfigString("heistPointsVariable", "points");
+        string joinTimerId = GetConfigString("heistJoinTimerId", "").Trim();
+        string lang = GetStoredLanguageFast();
+        string pointsWord = Msg("heistWordPoints", lang);
+        StopTimer(joinTimerId, DefaultJoinTimerName);
+
+        Dictionary<string, HeistParticipant> participants;
+        lock (StateLock)
+        {
+            participants = LoadParticipants();
+        }
+
+        int refunded = 0;
+        long totalRefunded = 0;
+        foreach (var p in participants.Values)
+        {
+            if (p == null || p.Bet <= 0)
+                continue;
+            if (AddUserPoints(p.UserId, p.UserName, pointsVariable, p.Bet))
+            {
+                refunded++;
+                totalRefunded = SafeAdd(totalRefunded, p.Bet);
+            }
+        }
+
+        ClearLobbyState();
+        CPH.SetGlobalVar(VarHeistExecuting, false, false);
+
+        if (wasActive || refunded > 0)
+        {
+            string chatAbortMsg = (lang == "en")
+                ? $"🛑 The ongoing bank heist was cancelled by the streamer! All bets ({totalRefunded} {pointsWord}) have been refunded."
+                : $"🛑 Der laufende Bankraub wurde vom Streamer abgebrochen! Alle Einsätze ({totalRefunded} {pointsWord}) wurden erstattet.";
+            SafeSendMessage(chatAbortMsg);
+            return $"Lobby abgebrochen & im Chat gemeldet. {refunded} Spieler erstattet ({totalRefunded} {pointsWord}).";
+        }
+
+        return "Keine aktive Lobby vorhanden.";
+    }
+
+    private void GetLiveStatusInfo(out string badgeText, out string stateCode, out string detailsText)
+    {
+        bool isExecuting = CPH.GetGlobalVar<bool>(VarHeistExecuting, false);
+        bool isLobbyActive = CPH.GetGlobalVar<bool>(VarHeistActive, false);
+        int joinTimeSec = Math.Max(1, GetConfigInt("heistJoinTime", 120));
+        int cooldownSec = Math.Max(0, GetConfigInt("heistCooldown", 600));
+        string pointsWord = Msg("heistWordPoints", GetStoredLanguageFast());
+
+        if (isExecuting)
+        {
+            var participants = LoadParticipants();
+            long totalBet = 0;
+            foreach (var p in participants.Values)
+                if (p != null) totalBet = SafeAdd(totalBet, p.Bet);
+
+            badgeText = "RAUB DURCHFÜHRUNG";
+            stateCode = "executing";
+            detailsText = $"Die Crew ist gerade in der Bank!\nTeilnehmer: {participants.Count} Spieler  •  Gesamtpott: {totalBet} {pointsWord}";
+            return;
+        }
+
+        if (isLobbyActive)
+        {
+            var participants = LoadParticipants();
+            long totalBet = 0;
+            foreach (var p in participants.Values)
+                if (p != null) totalBet = SafeAdd(totalBet, p.Bet);
+
+            int remainingSec = joinTimeSec;
+            string rawIsoTime = CPH.GetGlobalVar<string>(VarStartTimeIso, false);
+            if (TryParseIsoUtc(rawIsoTime, out DateTime startTimeUtc))
+            {
+                int elapsed = (int)(GetUtcNow() - startTimeUtc).TotalSeconds;
+                remainingSec = Math.Max(0, joinTimeSec - elapsed);
+            }
+
+            badgeText = "RAUB AKTIV";
+            stateCode = "active";
+            detailsText = $"Beitrittsphase läuft  •  Restzeit: {remainingSec}s\nTeilnehmer: {participants.Count} Spieler  •  Gesamtpott: {totalBet} {pointsWord}";
+            return;
+        }
+
+        if (TryGetRemainingCooldown(cooldownSec, out int remaining))
+        {
+            badgeText = "COOLDOWN";
+            stateCode = "cooldown";
+            detailsText = $"Die Bank ist aktuell gesperrt.\nVerbleibender Cooldown: {remaining} Sekunden";
+            return;
+        }
+
+        badgeText = "BEREIT";
+        stateCode = "ready";
+        detailsText = "Keine aktive Lobby  •  Bereit für den nächsten Raubzug!\nTeilnehmer: 0 Spieler  •  Cooldown: Inaktiv";
+    }
+
+    private ImageSource CreateVaultWindowIcon()
+    {
+        try
+        {
+            var visual = new DrawingVisual();
+            using (DrawingContext dc = visual.RenderOpen())
+            {
+                // Vault body (dark slate with Twitch purple border)
+                var bodyBrush = new SolidColorBrush(Color.FromRgb(28, 28, 38));
+                var purplePen = new Pen(new SolidColorBrush(Color.FromRgb(145, 70, 255)), 2.2);
+                dc.DrawRoundedRectangle(bodyBrush, purplePen, new Rect(2, 2, 28, 28), 5, 5);
+
+                // Inner vault door frame
+                var innerPen = new Pen(new SolidColorBrush(Color.FromRgb(72, 72, 98)), 1.2);
+                dc.DrawRoundedRectangle(null, innerPen, new Rect(5.5, 5.5, 21, 21), 3, 3);
+
+                // Golden vault wheel & spokes
+                var goldBrush = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+                var goldPen = new Pen(goldBrush, 2.0);
+                dc.DrawEllipse(null, goldPen, new Point(16, 16), 6.2, 6.2);
+                dc.DrawLine(goldPen, new Point(16, 10.2), new Point(16, 21.8));
+                dc.DrawLine(goldPen, new Point(10.2, 16), new Point(21.8, 16));
+                dc.DrawEllipse(goldBrush, null, new Point(16, 16), 2.2, 2.2);
+            }
+
+            var bmp = new RenderTargetBitmap(32, 32, 96, 96, PixelFormats.Pbgra32);
+            bmp.Render(visual);
+            bmp.Freeze();
+            return bmp;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void OpenDirectoryInExplorer(string dirPath)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(dirPath))
+                return;
+            Directory.CreateDirectory(dirPath);
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = dirPath,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            CPH.LogWarn($"[Bankheist] Could not open directory: {SanitizeLogText(ex.Message)}");
+        }
+    }
+
+    // =========================================================================
+    // NATIVE DARK-MODE SETTINGS GUI (WINFORMS ON STA THREAD)
+    // =========================================================================
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    private void TryEnableDarkTitleBar(IntPtr handle)
+    {
+        try
+        {
+            if (handle == IntPtr.Zero) return;
+            int useDark = 1;
+            // Windows 10 20H1+ & Windows 11 (attr 20), fallback Windows 10 1809-1909 (attr 19)
+            if (DwmSetWindowAttribute(handle, 20, ref useDark, sizeof(int)) != 0)
+                DwmSetWindowAttribute(handle, 19, ref useDark, sizeof(int));
+        }
+        catch { }
+    }
+
+    private void RunSettingsGuiThread()
+    {
+        try
+        {
+            Window win = BuildSettingsWindow();
+            lock (UiLock)
+            {
+                ActiveSettingsWindow = win;
+            }
+
+            win.Closed += delegate
+            {
+                lock (UiLock)
+                {
+                    if (ActiveSettingsWindow == win)
+                        ActiveSettingsWindow = null;
+                }
+                Dispatcher.CurrentDispatcher.InvokeShutdown();
+            };
+
+            win.Show();
+            Dispatcher.Run();
+        }
+        catch (Exception ex)
+        {
+            CPH.LogError($"[Bankheist] WPF Settings GUI error: {SanitizeLogText(ex.Message)}");
+        }
+    }
+
+    private class ChangelogEntry
+    {
+        public string Badge { get; set; }
+        public string RefCode { get; set; }
+        public string DateText { get; set; }
+        public string Title { get; set; }
+        public string Details { get; set; }
+        public string Url { get; set; }
+    }
+
+    private List<ChangelogEntry> FetchRepositoryChangelog(string mode, out string errorMsg)
+    {
+        errorMsg = "";
+        var items = new List<ChangelogEntry>();
+        bool isDev = string.Equals(mode, "dev", StringComparison.OrdinalIgnoreCase);
+        string apiUrl = isDev ? GitHubDevCommitsListUrl : GitHubReleasesListUrl;
+
+        try
+        {
+            string json = HttpGetBounded(apiUrl, "api.github.com", "application/vnd.github+json", UpdateCheckTimeoutMs, MaxChangelogJsonBytes);
+            JArray arr = JArray.Parse(json);
+
+            for (int i = 0; i < arr.Count; i++)
+            {
+                JObject obj = arr[i] as JObject;
+                if (obj == null)
+                    continue;
+
+                if (isDev)
+                {
+                    string sha = (obj["sha"] != null ? obj["sha"].ToString() : "").Trim();
+                    string shortSha = sha.Length >= 7 ? sha.Substring(0, 7) : sha;
+                    string htmlUrl = (obj["html_url"] != null ? obj["html_url"].ToString() : "").Trim();
+                    if (string.IsNullOrEmpty(htmlUrl))
+                        htmlUrl = GitHubDevCommitsWebUrl;
+
+                    JObject commitObj = obj["commit"] as JObject;
+                    string rawMsg = commitObj != null && commitObj["message"] != null ? commitObj["message"].ToString() : "";
+                    string dateRaw = "";
+                    if (commitObj != null)
+                    {
+                        JObject authorObj = commitObj["author"] as JObject;
+                        if (authorObj != null && authorObj["date"] != null)
+                            dateRaw = authorObj["date"].ToString();
+                    }
+
+                    string[] lines = rawMsg.Replace("\r\n", "\n").Split('\n');
+                    string title = lines.Length > 0 ? lines[0].Trim() : "(ohne Nachricht)";
+                    StringBuilder detailSb = new StringBuilder();
+                    for (int l = 1; l < lines.Length; l++)
+                    {
+                        string ln = lines[l].Trim();
+                        if (ln.Length == 0) continue;
+                        if (detailSb.Length > 0) detailSb.Append("\n");
+                        detailSb.Append(ln);
+                        if (detailSb.Length >= 280) break;
+                    }
+
+                    string badge = "COMMIT";
+                    string lowerTitle = title.ToLowerInvariant();
+                    if (lowerTitle.StartsWith("fix")) badge = "FIX";
+                    else if (lowerTitle.StartsWith("feat")) badge = "FEAT";
+                    else if (lowerTitle.StartsWith("refactor") || lowerTitle.StartsWith("perf")) badge = "IMPROVE";
+                    else if (lowerTitle.StartsWith("docs")) badge = "DOCS";
+                    else if (lowerTitle.StartsWith("chore")) badge = "CHORE";
+
+                    items.Add(new ChangelogEntry
+                    {
+                        Badge = badge,
+                        RefCode = shortSha,
+                        DateText = FormatIsoLocalShort(dateRaw),
+                        Title = title,
+                        Details = detailSb.ToString(),
+                        Url = htmlUrl
+                    });
+                }
+                else
+                {
+                    bool isDraft = obj["draft"] != null && obj["draft"].Value<bool>();
+                    if (isDraft) continue;
+
+                    string tag = (obj["tag_name"] != null ? obj["tag_name"].ToString() : "").Trim();
+                    string name = (obj["name"] != null ? obj["name"].ToString() : "").Trim();
+                    if (string.IsNullOrEmpty(name)) name = tag;
+                    string published = obj["published_at"] != null ? obj["published_at"].ToString() : "";
+                    string body = (obj["body"] != null ? obj["body"].ToString() : "").Replace("\r\n", "\n").Trim();
+                    if (body.Length > 420)
+                        body = body.Substring(0, 417).TrimEnd() + "...";
+                    string htmlUrl = (obj["html_url"] != null ? obj["html_url"].ToString() : "").Trim();
+                    if (string.IsNullOrEmpty(htmlUrl))
+                        htmlUrl = GitHubReleasesWebUrl;
+
+                    items.Add(new ChangelogEntry
+                    {
+                        Badge = "RELEASE",
+                        RefCode = tag,
+                        DateText = FormatIsoLocalShort(published),
+                        Title = name,
+                        Details = body,
+                        Url = htmlUrl
+                    });
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            errorMsg = SanitizeLogText(ex.Message);
+            CPH.LogWarn($"[Bankheist] Changelog fetch failed ({mode}): {errorMsg}");
+        }
+
+        return items;
+    }
+
+    private string FormatIsoLocalShort(string isoUtc)
+    {
+        if (string.IsNullOrEmpty(isoUtc))
+            return "";
+        DateTime parsed;
+        if (DateTime.TryParse(isoUtc, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out parsed))
+            return parsed.ToLocalTime().ToString("dd.MM.yyyy HH:mm", CultureInfo.InvariantCulture);
+        return isoUtc;
+    }
+
+    private class PluginVarDescriptor
+    {
+        public string Key { get; set; }
+        public string Category { get; set; }
+        public string Type { get; set; } // "int", "long", "bool", "string"
+        public string DefaultValue { get; set; }
+        public string Description { get; set; }
+        public bool Persisted { get; set; }
+
+        public PluginVarDescriptor(string key, string category, string type, string defaultValue, string description, bool persisted = true)
+        {
+            Key = key;
+            Category = category;
+            Type = type;
+            DefaultValue = defaultValue;
+            Description = description;
+            Persisted = persisted;
+        }
+    }
+
+    private PluginVarDescriptor[] GetKnownPluginVariables()
+    {
+        return new PluginVarDescriptor[]
+        {
+            new PluginVarDescriptor(VarHeistActive, "Live-Heist (Runtime)", "bool", "false", "Bankheist aktuell im Anmelde-/Laufzustand (nicht persistent)", false),
+            new PluginVarDescriptor(VarHeistExecuting, "Live-Heist (Runtime)", "bool", "false", "Bankheist wird gerade ausgewertet (nicht persistent)", false),
+            new PluginVarDescriptor(VarCooldownActive, "Live-Heist (Runtime)", "bool", "false", "Heist-Cooldown aktuell aktiv (nicht persistent)", false),
+            new PluginVarDescriptor(VarParticipants, "Live-Heist (Runtime)", "string", "[]", "Aktuelle Teilnehmerliste als JSON (nicht persistent)", false),
+            new PluginVarDescriptor(VarStartTimeIso, "Live-Heist (Runtime)", "string", "", "Startzeitpunkt des laufenden Heists (ISO-8601 UTC, nicht persistent)", false),
+            new PluginVarDescriptor(VarUsedCommand, "Live-Heist (Runtime)", "string", "", "Verwendeter Start-Befehl der laufenden Runde (nicht persistent)", false),
+            new PluginVarDescriptor(VarLastRunIso, "Verlauf & Sprache", "string", "", "Zeitpunkt des zuletzt durchgeführten Bankheists (ISO-8601 UTC)"),
+            new PluginVarDescriptor("heistLanguage", "Verlauf & Sprache", "string", "de", "Gespeicherte Sprache (Legacy / Sync)"),
+            new PluginVarDescriptor("heistWordPoints", "Verlauf & Sprache", "string", "", "Benutzerdefinierte Punkte-Bezeichnung (Legacy)"),
+            new PluginVarDescriptor(VarScriptVersion, "Updater & System", "string", ScriptVersion, "Installierte Script-Version"),
+            new PluginVarDescriptor(VarLatestVersion, "Updater & System", "string", "", "Zuletzt ermittelte Zielversion"),
+            new PluginVarDescriptor(VarUpdateAvailable, "Updater & System", "string", "false", "Update verfügbar (true / false)"),
+            new PluginVarDescriptor(VarUpdateChannel, "Updater & System", "string", DefaultUpdateChannel, "Aktiver Update-Kanal (stable / dev)"),
+            new PluginVarDescriptor(VarInstalledDevSha, "Updater & System", "string", "", "Installierter Dev-Commit-SHA"),
+            new PluginVarDescriptor(VarLatestDevSha, "Updater & System", "string", "", "Aktuellster Dev-Commit-SHA auf GitHub"),
+            new PluginVarDescriptor(VarLastUpdateCheckIso, "Updater & System", "string", "", "Letzte Update-Prüfung (ISO-8601 UTC)"),
+            new PluginVarDescriptor(VarLastManualUpdateIso, "Updater & System", "string", "", "Letzte manuelle Update-Prüfung")
+        };
+    }
+
+    private string ReadLivePluginVariable(string key, string type, bool persisted)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return "";
+        try
+        {
+            if (string.Equals(type, "int", StringComparison.OrdinalIgnoreCase))
+                return CPH.GetGlobalVar<int>(key, persisted).ToString(CultureInfo.InvariantCulture);
+            if (string.Equals(type, "long", StringComparison.OrdinalIgnoreCase))
+                return CPH.GetGlobalVar<long>(key, persisted).ToString(CultureInfo.InvariantCulture);
+            if (string.Equals(type, "bool", StringComparison.OrdinalIgnoreCase))
+                return CPH.GetGlobalVar<bool>(key, persisted) ? "true" : "false";
+            object rawObj = CPH.GetGlobalVar<object>(key, persisted);
+            return rawObj != null ? rawObj.ToString() : "";
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private bool WriteLivePluginVariable(string key, string type, string rawValue, bool persisted, out string error)
+    {
+        error = "";
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            error = "Variablenname darf nicht leer sein.";
+            return false;
+        }
+        string cleanKey = key.Trim();
+        try
+        {
+            if (string.Equals(type, "int", StringComparison.OrdinalIgnoreCase))
+            {
+                int parsedInt;
+                if (!int.TryParse((rawValue ?? "").Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedInt))
+                {
+                    error = "Ungültige Ganzzahl für '" + cleanKey + "'.";
+                    return false;
+                }
+                CPH.SetGlobalVar(cleanKey, parsedInt, persisted);
+                return true;
+            }
+            if (string.Equals(type, "long", StringComparison.OrdinalIgnoreCase))
+            {
+                long parsedLong;
+                if (!long.TryParse((rawValue ?? "").Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedLong))
+                {
+                    error = "Ungültige Ganzzahl (long) für '" + cleanKey + "'.";
+                    return false;
+                }
+                CPH.SetGlobalVar(cleanKey, parsedLong, persisted);
+                return true;
+            }
+            if (string.Equals(type, "bool", StringComparison.OrdinalIgnoreCase))
+            {
+                string trimmed = (rawValue ?? "").Trim();
+                bool parsedBool = string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase) ||
+                                  trimmed == "1" ||
+                                  string.Equals(trimmed, "yes", StringComparison.OrdinalIgnoreCase) ||
+                                  string.Equals(trimmed, "on", StringComparison.OrdinalIgnoreCase);
+                CPH.SetGlobalVar(cleanKey, parsedBool, persisted);
+                return true;
+            }
+            CPH.SetGlobalVar(cleanKey, rawValue ?? "", persisted);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = SanitizeLogText(ex.Message);
+            return false;
+        }
+    }
+
+    private string BuildSettingsXaml()
+    {
+        return @"<Window xmlns=""http://schemas.microsoft.com/winfx/2006/xaml/presentation""
+        xmlns:x=""http://schemas.microsoft.com/winfx/2006/xaml""
+        Title=""Bankheist Settings""
+        Width=""1040"" Height=""680"" MinWidth=""980"" MinHeight=""640""
+        WindowStartupLocation=""CenterScreen""
+        Background=""#1C1C23"" Foreground=""#F0F0F8"" FontFamily=""Segoe UI"" FontSize=""13"">
+  <Window.Resources>
+    <SolidColorBrush x:Key=""BgWindow"" Color=""#1C1C23""/>
+    <SolidColorBrush x:Key=""BgBar"" Color=""#16161C""/>
+    <SolidColorBrush x:Key=""BgNav"" Color=""#191920""/>
+    <SolidColorBrush x:Key=""BgCard"" Color=""#23232D""/>
+    <SolidColorBrush x:Key=""BgInput"" Color=""#17171E""/>
+    <SolidColorBrush x:Key=""BorderSubtle"" Color=""#323242""/>
+    <SolidColorBrush x:Key=""BorderInput"" Color=""#3A3A4C""/>
+    <SolidColorBrush x:Key=""AccentPurple"" Color=""#9146FF""/>
+    <SolidColorBrush x:Key=""AccentPurpleHover"" Color=""#A970FF""/>
+    <SolidColorBrush x:Key=""TextPrimary"" Color=""#F0F0F8""/>
+    <SolidColorBrush x:Key=""TextMuted"" Color=""#9A9AB0""/>
+
+    <Style x:Key=""CardStyle"" TargetType=""Border"">
+      <Setter Property=""Background"" Value=""{StaticResource BgCard}""/>
+      <Setter Property=""BorderBrush"" Value=""{StaticResource BorderSubtle}""/>
+      <Setter Property=""BorderThickness"" Value=""1""/>
+      <Setter Property=""CornerRadius"" Value=""8""/>
+      <Setter Property=""Padding"" Value=""16,14""/>
+    </Style>
+
+    <Style x:Key=""CardTitleStyle"" TargetType=""TextBlock"">
+      <Setter Property=""Foreground"" Value=""#D7C2FF""/>
+      <Setter Property=""FontWeight"" Value=""Bold""/>
+      <Setter Property=""FontSize"" Value=""12.5""/>
+      <Setter Property=""Margin"" Value=""0,0,0,8""/>
+    </Style>
+
+    <Style x:Key=""HintStyle"" TargetType=""TextBlock"">
+      <Setter Property=""Foreground"" Value=""{StaticResource TextMuted}""/>
+      <Setter Property=""FontSize"" Value=""11""/>
+      <Setter Property=""TextWrapping"" Value=""Wrap""/>
+    </Style>
+
+    <Style x:Key=""DarkTextBox"" TargetType=""TextBox"">
+      <Setter Property=""Background"" Value=""{StaticResource BgInput}""/>
+      <Setter Property=""Foreground"" Value=""{StaticResource TextPrimary}""/>
+      <Setter Property=""CaretBrush"" Value=""#A970FF""/>
+      <Setter Property=""BorderBrush"" Value=""{StaticResource BorderInput}""/>
+      <Setter Property=""BorderThickness"" Value=""1""/>
+      <Setter Property=""Padding"" Value=""8,5""/>
+      <Setter Property=""VerticalContentAlignment"" Value=""Center""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""TextBox"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""{TemplateBinding BorderThickness}"" CornerRadius=""5"">
+              <ScrollViewer x:Name=""PART_ContentHost"" Margin=""0""/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsFocused"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""BorderBrush"" Value=""#9146FF""/>
+              </Trigger>
+              <Trigger Property=""IsEnabled"" Value=""False"">
+                <Setter TargetName=""bd"" Property=""Opacity"" Value=""0.45""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""DarkPasswordBox"" TargetType=""PasswordBox"">
+      <Setter Property=""Background"" Value=""{StaticResource BgInput}""/>
+      <Setter Property=""Foreground"" Value=""{StaticResource TextPrimary}""/>
+      <Setter Property=""CaretBrush"" Value=""#A970FF""/>
+      <Setter Property=""BorderBrush"" Value=""{StaticResource BorderInput}""/>
+      <Setter Property=""BorderThickness"" Value=""1""/>
+      <Setter Property=""Padding"" Value=""8,5""/>
+      <Setter Property=""VerticalContentAlignment"" Value=""Center""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""PasswordBox"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""{TemplateBinding BorderThickness}"" CornerRadius=""5"">
+              <ScrollViewer x:Name=""PART_ContentHost"" Margin=""0""/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsFocused"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""BorderBrush"" Value=""#9146FF""/>
+              </Trigger>
+              <Trigger Property=""IsEnabled"" Value=""False"">
+                <Setter TargetName=""bd"" Property=""Opacity"" Value=""0.45""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""DarkButton"" TargetType=""Button"">
+      <Setter Property=""Background"" Value=""#272733""/>
+      <Setter Property=""Foreground"" Value=""#E8E8F4""/>
+      <Setter Property=""BorderBrush"" Value=""#3C3C4E""/>
+      <Setter Property=""BorderThickness"" Value=""1""/>
+      <Setter Property=""Padding"" Value=""14,7""/>
+      <Setter Property=""FontWeight"" Value=""SemiBold""/>
+      <Setter Property=""FontSize"" Value=""12.5""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""Button"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""{TemplateBinding BorderThickness}"" CornerRadius=""6"" Padding=""{TemplateBinding Padding}"">
+              <ContentPresenter HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsMouseOver"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#333344""/>
+              </Trigger>
+              <Trigger Property=""IsPressed"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Opacity"" Value=""0.85""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""PrimaryButton"" TargetType=""Button"" BasedOn=""{StaticResource DarkButton}"">
+      <Setter Property=""Background"" Value=""#9146FF""/>
+      <Setter Property=""BorderBrush"" Value=""#A970FF""/>
+      <Setter Property=""Foreground"" Value=""#FFFFFF""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""Button"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""1"" CornerRadius=""6"" Padding=""{TemplateBinding Padding}"">
+              <ContentPresenter HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsMouseOver"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#A970FF""/>
+              </Trigger>
+              <Trigger Property=""IsPressed"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#772CE8""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""AmberButton"" TargetType=""Button"" BasedOn=""{StaticResource DarkButton}"">
+      <Setter Property=""Background"" Value=""#2E2414""/>
+      <Setter Property=""BorderBrush"" Value=""#F59E0B""/>
+      <Setter Property=""Foreground"" Value=""#FCD34D""/>
+    </Style>
+
+    <Style x:Key=""DangerButton"" TargetType=""Button"" BasedOn=""{StaticResource DarkButton}"">
+      <Setter Property=""Background"" Value=""#331A1D""/>
+      <Setter Property=""BorderBrush"" Value=""#EF4444""/>
+      <Setter Property=""Foreground"" Value=""#FCA5A5""/>
+    </Style>
+
+    <Style x:Key=""NavButton"" TargetType=""Button"">
+      <Setter Property=""Background"" Value=""Transparent""/>
+      <Setter Property=""Foreground"" Value=""#9A9AB0""/>
+      <Setter Property=""BorderThickness"" Value=""0,0,0,2""/>
+      <Setter Property=""BorderBrush"" Value=""Transparent""/>
+      <Setter Property=""Padding"" Value=""16,10""/>
+      <Setter Property=""FontSize"" Value=""13""/>
+      <Setter Property=""FontWeight"" Value=""Medium""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""Button"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""{TemplateBinding BorderThickness}"" Padding=""{TemplateBinding Padding}"">
+              <ContentPresenter HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsMouseOver"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#22222C""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""PurpleSlider"" TargetType=""Slider"">
+      <Setter Property=""Minimum"" Value=""0""/>
+      <Setter Property=""Maximum"" Value=""100""/>
+      <Setter Property=""IsSnapToTickEnabled"" Value=""True""/>
+      <Setter Property=""TickFrequency"" Value=""1""/>
+      <Setter Property=""Height"" Value=""22""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""Slider"">
+            <Grid VerticalAlignment=""Center"">
+              <Border Height=""8"" CornerRadius=""4"" Background=""#15151C"" BorderBrush=""#2E2E3D"" BorderThickness=""1""/>
+              <Track x:Name=""PART_Track"">
+                <Track.DecreaseRepeatButton>
+                  <RepeatButton Command=""Slider.DecreaseLarge"" Focusable=""False"">
+                    <RepeatButton.Template>
+                      <ControlTemplate TargetType=""RepeatButton"">
+                        <Border Height=""8"" CornerRadius=""4,0,0,4"">
+                          <Border.Background>
+                            <LinearGradientBrush StartPoint=""0,0"" EndPoint=""1,0"">
+                              <GradientStop Color=""#772CE8"" Offset=""0""/>
+                              <GradientStop Color=""#A970FF"" Offset=""1""/>
+                            </LinearGradientBrush>
+                          </Border.Background>
+                        </Border>
+                      </ControlTemplate>
+                    </RepeatButton.Template>
+                  </RepeatButton>
+                </Track.DecreaseRepeatButton>
+                <Track.IncreaseRepeatButton>
+                  <RepeatButton Command=""Slider.IncreaseLarge"" Focusable=""False"">
+                    <RepeatButton.Template>
+                      <ControlTemplate TargetType=""RepeatButton"">
+                        <Border Height=""8"" Background=""Transparent""/>
+                      </ControlTemplate>
+                    </RepeatButton.Template>
+                  </RepeatButton>
+                </Track.IncreaseRepeatButton>
+                <Track.Thumb>
+                  <Thumb Width=""16"" Height=""16"">
+                    <Thumb.Template>
+                      <ControlTemplate TargetType=""Thumb"">
+                        <Ellipse Fill=""#A970FF"" Stroke=""#FFFFFF"" StrokeThickness=""1.5""/>
+                      </ControlTemplate>
+                    </Thumb.Template>
+                  </Thumb>
+                </Track.Thumb>
+              </Track>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""DarkCheckBox"" TargetType=""CheckBox"">
+      <Setter Property=""Foreground"" Value=""#E0E0F0""/>
+      <Setter Property=""FontSize"" Value=""13""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""CheckBox"">
+            <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
+              <Border x:Name=""box"" Width=""17"" Height=""17"" CornerRadius=""4"" Background=""#16161D"" BorderBrush=""#52526B"" BorderThickness=""1.5"" Margin=""0,0,9,0"" VerticalAlignment=""Center"">
+                <TextBlock x:Name=""chk"" Text=""✓"" Foreground=""#FFFFFF"" FontSize=""11"" FontWeight=""Bold"" HorizontalAlignment=""Center"" VerticalAlignment=""Center"" Visibility=""Collapsed""/>
+              </Border>
+              <ContentPresenter VerticalAlignment=""Center""/>
+            </StackPanel>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsChecked"" Value=""True"">
+                <Setter TargetName=""box"" Property=""Background"" Value=""#9146FF""/>
+                <Setter TargetName=""box"" Property=""BorderBrush"" Value=""#A970FF""/>
+                <Setter TargetName=""chk"" Property=""Visibility"" Value=""Visible""/>
+              </Trigger>
+              <Trigger Property=""IsMouseOver"" Value=""True"">
+                <Setter TargetName=""box"" Property=""BorderBrush"" Value=""#A970FF""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""DarkRadio"" TargetType=""RadioButton"">
+      <Setter Property=""Foreground"" Value=""#F0F0F8""/>
+      <Setter Property=""FontWeight"" Value=""SemiBold""/>
+      <Setter Property=""FontSize"" Value=""13""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""RadioButton"">
+            <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
+              <Border x:Name=""outer"" Width=""16"" Height=""16"" CornerRadius=""8"" Background=""#16161D"" BorderBrush=""#6A6A84"" BorderThickness=""2"" Margin=""0,0,9,0"" VerticalAlignment=""Center"">
+                <Ellipse x:Name=""dot"" Width=""7"" Height=""7"" Fill=""#A970FF"" Visibility=""Collapsed""/>
+              </Border>
+              <ContentPresenter VerticalAlignment=""Center""/>
+            </StackPanel>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsChecked"" Value=""True"">
+                <Setter TargetName=""outer"" Property=""BorderBrush"" Value=""#A970FF""/>
+                <Setter TargetName=""dot"" Property=""Visibility"" Value=""Visible""/>
+              </Trigger>
+              <Trigger Property=""IsMouseOver"" Value=""True"">
+                <Setter TargetName=""outer"" Property=""BorderBrush"" Value=""#A970FF""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType=""ComboBoxItem"">
+      <Setter Property=""Background"" Value=""#1C1C23""/>
+      <Setter Property=""Foreground"" Value=""#F0F0F8""/>
+      <Setter Property=""Padding"" Value=""10,6""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""ComboBoxItem"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" Padding=""{TemplateBinding Padding}"">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsHighlighted"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#3A285C""/>
+              </Trigger>
+              <Trigger Property=""IsSelected"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#4D3182""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""DarkComboBox"" TargetType=""ComboBox"">
+      <Setter Property=""Background"" Value=""#17171E""/>
+      <Setter Property=""Foreground"" Value=""#F0F0F8""/>
+      <Setter Property=""BorderBrush"" Value=""#3A3A4C""/>
+      <Setter Property=""BorderThickness"" Value=""1""/>
+      <Setter Property=""Padding"" Value=""10,5""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""ComboBox"">
+            <Grid>
+              <ToggleButton x:Name=""ToggleButton"" Focusable=""False"" IsChecked=""{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"" ClickMode=""Press"">
+                <ToggleButton.Template>
+                  <ControlTemplate TargetType=""ToggleButton"">
+                    <Border x:Name=""bd"" Background=""#17171E"" BorderBrush=""#3A3A4C"" BorderThickness=""1"" CornerRadius=""5"">
+                      <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""28""/></Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column=""1"" Text=""▾"" Foreground=""#A8A8C0"" HorizontalAlignment=""Center"" VerticalAlignment=""Center"" FontSize=""12""/>
+                      </Grid>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                      <Trigger Property=""IsMouseOver"" Value=""True"">
+                        <Setter TargetName=""bd"" Property=""BorderBrush"" Value=""#9146FF""/>
+                      </Trigger>
+                      <Trigger Property=""IsChecked"" Value=""True"">
+                        <Setter TargetName=""bd"" Property=""BorderBrush"" Value=""#9146FF""/>
+                      </Trigger>
+                    </ControlTemplate.Triggers>
+                  </ControlTemplate>
+                </ToggleButton.Template>
+              </ToggleButton>
+              <ContentPresenter IsHitTestVisible=""False"" Content=""{TemplateBinding SelectionBoxItem}"" ContentTemplate=""{TemplateBinding SelectionBoxItemTemplate}"" Margin=""10,0,28,0"" VerticalAlignment=""Center"" HorizontalAlignment=""Left""/>
+              <Popup IsOpen=""{TemplateBinding IsDropDownOpen}"" Placement=""Bottom"" AllowsTransparency=""True"" Focusable=""False"" PopupAnimation=""Slide"">
+                <Border MinWidth=""{TemplateBinding ActualWidth}"" MaxHeight=""240"" Background=""#1C1C23"" BorderBrush=""#52526B"" BorderThickness=""1"" CornerRadius=""6"" Margin=""0,2,0,0"" Padding=""2"">
+                  <ScrollViewer VerticalScrollBarVisibility=""Auto"">
+                    <ItemsPresenter/>
+                  </ScrollViewer>
+                </Border>
+              </Popup>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType=""ListBoxItem"">
+      <Setter Property=""Foreground"" Value=""#D4D4E4""/>
+      <Setter Property=""Padding"" Value=""8,5""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""ListBoxItem"">
+            <Border x:Name=""bd"" Background=""Transparent"" CornerRadius=""4"" Padding=""{TemplateBinding Padding}"" Margin=""0,1"">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsMouseOver"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#282836""/>
+              </Trigger>
+              <Trigger Property=""IsSelected"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#3A285C""/>
+                <Setter Property=""Foreground"" Value=""#FFFFFF""/>
+                <Setter Property=""FontWeight"" Value=""SemiBold""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType=""ScrollBar"">
+      <Setter Property=""Width"" Value=""8""/>
+      <Setter Property=""MinWidth"" Value=""8""/>
+      <Setter Property=""Background"" Value=""#15151C""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""ScrollBar"">
+            <Border Background=""#15151C"" CornerRadius=""4"" Margin=""2,0,0,0"">
+              <Track x:Name=""PART_Track"" IsDirectionReversed=""True"">
+                <Track.Thumb>
+                  <Thumb>
+                    <Thumb.Template>
+                      <ControlTemplate TargetType=""Thumb"">
+                        <Border x:Name=""thumbBd"" Background=""#3A3A4E"" CornerRadius=""4""/>
+                        <ControlTemplate.Triggers>
+                          <Trigger Property=""IsMouseOver"" Value=""True"">
+                            <Setter TargetName=""thumbBd"" Property=""Background"" Value=""#9146FF""/>
+                          </Trigger>
+                        </ControlTemplate.Triggers>
+                      </ControlTemplate>
+                    </Thumb.Template>
+                  </Thumb>
+                </Track.Thumb>
+              </Track>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key=""GreenButton"" TargetType=""Button"" BasedOn=""{StaticResource DarkButton}"">
+      <Setter Property=""Background"" Value=""#143222""/>
+      <Setter Property=""BorderBrush"" Value=""#22C55E""/>
+      <Setter Property=""Foreground"" Value=""#86EFAC""/>
+    </Style>
+  </Window.Resources>
+
+  <DockPanel LastChildFill=""True"">
+    <!-- HEADER -->
+    <Border DockPanel.Dock=""Top"" Background=""{StaticResource BgBar}"" BorderBrush=""{StaticResource BorderSubtle}"" BorderThickness=""0,0,0,1"" Padding=""18,10"">
+      <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
+        <TextBlock Text=""💰 Bankheist Settings"" FontSize=""15"" FontWeight=""Bold"" Foreground=""#F5F5FF"" VerticalAlignment=""Center""/>
+        <Border Background=""#2E2248"" BorderBrush=""#6B3FA0"" BorderThickness=""1"" CornerRadius=""10"" Padding=""9,2"" Margin=""12,0,0,0"" VerticalAlignment=""Center"">
+          <TextBlock x:Name=""TxtVerBadge"" Text=""v3.0.0-dev"" Foreground=""#C49BFF"" FontSize=""11"" FontWeight=""Bold""/>
+        </Border>
+        <Border x:Name=""BdChanBadge"" Background=""#3A2B12"" BorderBrush=""#B47409"" BorderThickness=""1"" CornerRadius=""10"" Padding=""9,2"" Margin=""8,0,0,0"" VerticalAlignment=""Center"">
+          <TextBlock x:Name=""TxtChanBadge"" Text=""CHANNEL: DEV"" Foreground=""#FBBF24"" FontSize=""11"" FontWeight=""Bold""/>
+        </Border>
+      </StackPanel>
+    </Border>
+
+    <!-- NAV TABS -->
+    <Border DockPanel.Dock=""Top"" Background=""{StaticResource BgNav}"" BorderBrush=""{StaticResource BorderSubtle}"" BorderThickness=""0,0,0,1"" Padding=""12,0"">
+      <StackPanel Orientation=""Horizontal"">
+        <Button x:Name=""NavBtn0"" Content=""1. Gameplay &amp; Rollen"" Style=""{StaticResource NavButton}""/>
+        <Button x:Name=""NavBtn1"" Content=""2. Punktesystem"" Style=""{StaticResource NavButton}""/>
+        <Button x:Name=""NavBtn2"" Content=""3. Sprache &amp; Texte"" Style=""{StaticResource NavButton}""/>
+        <Button x:Name=""NavBtn3"" Content=""4. Update &amp; Kanal"" Style=""{StaticResource NavButton}""/>
+        <Button x:Name=""NavBtn4"" Content=""5. System &amp; Status"" Style=""{StaticResource NavButton}""/>
+        <Button x:Name=""NavBtn5"" Content=""6. Changelog"" Style=""{StaticResource NavButton}""/>
+      </StackPanel>
+    </Border>
+
+    <!-- FOOTER -->
+    <Border DockPanel.Dock=""Bottom"" Background=""{StaticResource BgBar}"" BorderBrush=""{StaticResource BorderSubtle}"" BorderThickness=""0,1,0,0"" Padding=""18,10"">
+      <Grid>
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width=""*""/>
+          <ColumnDefinition Width=""Auto""/>
+        </Grid.ColumnDefinitions>
+        <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
+          <Ellipse Width=""8"" Height=""8"" Fill=""#22C55E"" Margin=""0,0,8,0""/>
+          <TextBlock x:Name=""TxtStatus"" Text=""settings.json geladen"" Foreground=""{StaticResource TextMuted}"" FontSize=""12"" VerticalAlignment=""Center""/>
+        </StackPanel>
+        <StackPanel Grid.Column=""1"" Orientation=""Horizontal"">
+          <Button x:Name=""BtnDefaults"" Content=""Standardwerte"" Style=""{StaticResource DarkButton}"" Margin=""0,0,8,0""/>
+          <Button x:Name=""BtnCancel"" Content=""Abbrechen"" Style=""{StaticResource DarkButton}"" Margin=""0,0,8,0""/>
+          <Button x:Name=""BtnSave"" Content=""💾 Speichern"" Style=""{StaticResource PrimaryButton}"" MinWidth=""125""/>
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <!-- CONTENT AREA -->
+    <Grid Margin=""18,16"">
+      <!-- TAB 1: GAMEPLAY & ROLLEN -->
+      <Grid x:Name=""TabPanel0"" Visibility=""Visible"">
+        <Grid.RowDefinitions>
+          <RowDefinition Height=""Auto""/>
+          <RowDefinition Height=""12""/>
+          <RowDefinition Height=""*""/>
+        </Grid.RowDefinitions>
+
+        <Border Grid.Row=""0"" Style=""{StaticResource CardStyle}"" Padding=""12,8"">
+          <StackPanel Orientation=""Horizontal"">
+            <Button x:Name=""Tab1SubBtn0"" Content=""⚙️ Allgemein"" Style=""{StaticResource DarkButton}"" Margin=""0,0,8,0"" Padding=""14,6""/>
+            <Button x:Name=""Tab1SubBtn1"" Content=""🔧 Erweitert (Variablen)"" Style=""{StaticResource DarkButton}"" Padding=""14,6""/>
+          </StackPanel>
+        </Border>
+
+        <!-- TAB 1 SUBMENÜ 0: ALLGEMEIN -->
+        <Grid x:Name=""Tab1SubPanel0"" Grid.Row=""2"" Visibility=""Visible"">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width=""*""/>
+          <ColumnDefinition Width=""16""/>
+          <ColumnDefinition Width=""*""/>
+        </Grid.ColumnDefinitions>
+
+        <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"">
+          <StackPanel>
+            <TextBlock Text=""🎯 EINSÄTZE &amp; ZEITEN"" Style=""{StaticResource CardTitleStyle}""/>
+            <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Min. Einsatz (heistMinBet)""/><TextBlock Text=""Mindesteinsatz pro Spieler"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtMinBet"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+
+            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Max. Einsatz (heistMaxBet)""/><TextBlock Text=""Höchsteinsatz (auch für !heist all)"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtMaxBet"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+
+            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Min. Teilnehmer (heistMinParticipants)""/><TextBlock Text=""Darunter Abbruch + Rückerstattung"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtMinPart"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+
+            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Gewinn-Multiplikator (heistWinMultiplier)""/><TextBlock Text=""Gesamtauszahlung = Einsatz × Faktor"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtMult"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+
+            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Beitrittszeit in Sek. (heistJoinTime)""/><TextBlock Text=""Dauer der Lobby-Phase"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtJoinTime"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+
+            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Cooldown in Sek. (heistCooldown)""/><TextBlock Text=""Sperrzeit nach einem Raubzug (0 = aus)"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtCooldown"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+          </StackPanel>
+        </Border>
+
+        <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
+          <DockPanel LastChildFill=""False"">
+            <StackPanel DockPanel.Dock=""Top"">
+              <TextBlock Text=""🛡️ ÜBERLEBENSCHANCEN NACH ROLLE (0 – 100 %)"" Style=""{StaticResource CardTitleStyle}""/>
+              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,14""/>
+
+              <DockPanel Margin=""0,0,0,4""><TextBlock Text=""👑 Broadcaster (heistChanceBroadcaster)""/><TextBlock x:Name=""LblChanceBc"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
+              <Slider x:Name=""SldChanceBc"" Style=""{StaticResource PurpleSlider}"" Margin=""0,0,0,14""/>
+
+              <DockPanel Margin=""0,0,0,4""><TextBlock Text=""⚔️ Moderator (heistChanceMod)""/><TextBlock x:Name=""LblChanceMod"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
+              <Slider x:Name=""SldChanceMod"" Style=""{StaticResource PurpleSlider}"" Margin=""0,0,0,14""/>
+
+              <DockPanel Margin=""0,0,0,4""><TextBlock Text=""💎 VIP (heistChanceVip)""/><TextBlock x:Name=""LblChanceVip"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
+              <Slider x:Name=""SldChanceVip"" Style=""{StaticResource PurpleSlider}"" Margin=""0,0,0,14""/>
+
+              <DockPanel Margin=""0,0,0,4""><TextBlock Text=""👤 Zuschauer (heistChanceUser)""/><TextBlock x:Name=""LblChanceUser"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
+              <Slider x:Name=""SldChanceUser"" Style=""{StaticResource PurpleSlider}""/>
+            </StackPanel>
+
+            <Border DockPanel.Dock=""Bottom"" Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"">
+              <TextBlock x:Name=""TxtCalcPreview"" Foreground=""#C4C4DC"" FontSize=""12"" TextWrapping=""Wrap"" LineHeight=""19""/>
+            </Border>
+          </DockPanel>
+        </Border>
+      </Grid>
+        <!-- TAB 1 SUBMENÜ 1: ERWEITERT (LIVE-VARIABLEN-EDITOR) -->
+        <Grid x:Name=""Tab1SubPanel1"" Grid.Row=""2"" Visibility=""Collapsed"">
+          <Grid.RowDefinitions>
+            <RowDefinition Height=""Auto""/>
+            <RowDefinition Height=""10""/>
+            <RowDefinition Height=""*""/>
+          </Grid.RowDefinitions>
+
+          <Border Grid.Row=""0"" Style=""{StaticResource CardStyle}"" Padding=""12,8"">
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width=""185""/>
+                <ColumnDefinition Width=""8""/>
+                <ColumnDefinition Width=""*""/>
+                <ColumnDefinition Width=""8""/>
+                <ColumnDefinition Width=""Auto""/>
+              </Grid.ColumnDefinitions>
+              <ComboBox x:Name=""CmbVarCat"" Grid.Column=""0"" Style=""{StaticResource DarkComboBox}""/>
+              <TextBox x:Name=""TxtVarSearch"" Grid.Column=""2"" Style=""{StaticResource DarkTextBox}"" ToolTip=""Nach Variablenname oder Beschreibung filtern""/>
+              <Button x:Name=""BtnVarReload"" Grid.Column=""4"" Content=""🔄 Live laden"" Style=""{StaticResource PrimaryButton}"" Padding=""12,5""/>
+            </Grid>
+          </Border>
+
+          <Grid Grid.Row=""2"">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width=""*""/>
+              <ColumnDefinition Width=""14""/>
+              <ColumnDefinition Width=""380""/>
+            </Grid.ColumnDefinitions>
+
+            <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"" Padding=""12,10"">
+              <DockPanel LastChildFill=""True"">
+                <TextBlock DockPanel.Dock=""Top"" Text=""📋 STREAMER.BOT GLOBAL VARIABLES (LIVE)"" Style=""{StaticResource CardTitleStyle}""/>
+                <ListBox x:Name=""ListPluginVars"" Background=""#16161D"" BorderBrush=""#323242"" Foreground=""#ECECF4"" FontFamily=""Consolas"" FontSize=""12""/>
+              </DockPanel>
+            </Border>
+
+            <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"" Padding=""12,10"">
+              <DockPanel LastChildFill=""False"">
+                <StackPanel DockPanel.Dock=""Top"">
+                  <TextBlock Text=""✏️ WERT KORRIGIEREN / LIVE SETZEN"" Style=""{StaticResource CardTitleStyle}""/>
+                  <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,10""/>
+
+                  <TextBlock x:Name=""TxtVarSelKey"" Text=""—"" FontFamily=""Consolas"" FontSize=""13.5"" FontWeight=""Bold"" Foreground=""#C49BFF""/>
+                  <TextBlock x:Name=""TxtVarSelDesc"" Text=""Wähle links eine Variable aus."" Style=""{StaticResource HintStyle}"" Margin=""0,2,0,10""/>
+
+                  <!-- INT / LONG EDITOR -->
+                  <StackPanel x:Name=""PnlVarEditInt"" Visibility=""Collapsed"" Margin=""0,0,0,10"">
+                    <TextBlock Text=""Ganzzahl-Wert:"" Style=""{StaticResource HintStyle}"" Margin=""0,0,0,4""/>
+                    <TextBox x:Name=""TxtVarIntVal"" Style=""{StaticResource DarkTextBox}"" FontFamily=""Consolas"" FontSize=""13""/>
+                    <WrapPanel Margin=""0,6,0,0"">
+                      <Button x:Name=""BtnVarMinus10"" Content=""-10"" Style=""{StaticResource DarkButton}"" Padding=""8,3"" Margin=""0,0,5,0""/>
+                      <Button x:Name=""BtnVarMinus1"" Content=""-1"" Style=""{StaticResource DarkButton}"" Padding=""8,3"" Margin=""0,0,5,0""/>
+                      <Button x:Name=""BtnVarPlus1"" Content=""+1"" Style=""{StaticResource DarkButton}"" Padding=""8,3"" Margin=""0,0,5,0""/>
+                      <Button x:Name=""BtnVarPlus10"" Content=""+10"" Style=""{StaticResource DarkButton}"" Padding=""8,3"" Margin=""0,0,5,0""/>
+                      <Button x:Name=""BtnVarZero"" Content=""= 0"" Style=""{StaticResource DarkButton}"" Padding=""8,3""/>
+                    </WrapPanel>
+                  </StackPanel>
+
+                  <!-- BOOL EDITOR -->
+                  <StackPanel x:Name=""PnlVarEditBool"" Visibility=""Collapsed"" Margin=""0,0,0,10"">
+                    <TextBlock Text=""Status (Boolean):"" Style=""{StaticResource HintStyle}"" Margin=""0,0,0,6""/>
+                    <Grid>
+                      <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""8""/><ColumnDefinition Width=""*""/></Grid.ColumnDefinitions>
+                      <Button x:Name=""BtnVarBoolTrue"" Grid.Column=""0"" Content=""🟢 true"" Style=""{StaticResource GreenButton}"" Padding=""8,6""/>
+                      <Button x:Name=""BtnVarBoolFalse"" Grid.Column=""2"" Content=""🔴 false"" Style=""{StaticResource DangerButton}"" Padding=""8,6""/>
+                    </Grid>
+                  </StackPanel>
+
+                  <!-- STRING EDITOR -->
+                  <StackPanel x:Name=""PnlVarEditStr"" Visibility=""Visible"" Margin=""0,0,0,10"">
+                    <TextBlock Text=""Text-Wert:"" Style=""{StaticResource HintStyle}"" Margin=""0,0,0,4""/>
+                    <TextBox x:Name=""TxtVarStrVal"" Style=""{StaticResource DarkTextBox}"" FontFamily=""Consolas"" AcceptsReturn=""True"" TextWrapping=""Wrap"" Height=""66"" VerticalContentAlignment=""Top""/>
+                  </StackPanel>
+
+                  <Grid Margin=""0,2,0,0"">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""6""/><ColumnDefinition Width=""Auto""/><ColumnDefinition Width=""6""/><ColumnDefinition Width=""Auto""/></Grid.ColumnDefinitions>
+                    <Button x:Name=""BtnVarApply"" Grid.Column=""0"" Content=""✅ Live setzen"" Style=""{StaticResource GreenButton}"" Padding=""10,6""/>
+                    <Button x:Name=""BtnVarReset"" Grid.Column=""2"" Content=""↺ Standard"" Style=""{StaticResource DarkButton}"" Padding=""10,6""/>
+                    <Button x:Name=""BtnVarUnset"" Grid.Column=""4"" Content=""🗑️"" Style=""{StaticResource DangerButton}"" Padding=""10,6"" ToolTip=""Variable in Streamer.bot löschen (Unset)""/>
+                  </Grid>
+                </StackPanel>
+
+                <!-- FREIE VARIABLE -->
+                <Border DockPanel.Dock=""Bottom"" Background=""#17171E"" BorderBrush=""#323242"" BorderThickness=""1"" CornerRadius=""6"" Padding=""10,8"">
+                  <StackPanel>
+                    <TextBlock Text=""➕ Freie Global-Variable setzen"" FontWeight=""Bold"" FontSize=""11.5"" Foreground=""#C4C4DC"" Margin=""0,0,0,6""/>
+                    <Grid Margin=""0,0,0,6"">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""6""/><ColumnDefinition Width=""82""/></Grid.ColumnDefinitions>
+                      <TextBox x:Name=""TxtCustomVarKey"" Grid.Column=""0"" Style=""{StaticResource DarkTextBox}"" FontFamily=""Consolas"" ToolTip=""Variablenname (z. B. heist_custom)""/>
+                      <ComboBox x:Name=""CmbCustomVarType"" Grid.Column=""2"" Style=""{StaticResource DarkComboBox}""/>
+                    </Grid>
+                    <Grid>
+                      <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""6""/><ColumnDefinition Width=""Auto""/></Grid.ColumnDefinitions>
+                      <TextBox x:Name=""TxtCustomVarVal"" Grid.Column=""0"" Style=""{StaticResource DarkTextBox}"" FontFamily=""Consolas""/>
+                      <Button x:Name=""BtnCustomVarApply"" Grid.Column=""2"" Content=""Setzen"" Style=""{StaticResource PrimaryButton}"" Padding=""10,4""/>
+                    </Grid>
+                  </StackPanel>
+                </Border>
+              </DockPanel>
+            </Border>
+          </Grid>
+        </Grid>
+      </Grid>
+
+      <!-- TAB 2: PUNKTESYSTEM -->
+      <Grid x:Name=""TabPanel1"" Visibility=""Collapsed"">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width=""*""/>
+          <ColumnDefinition Width=""16""/>
+          <ColumnDefinition Width=""*""/>
+        </Grid.ColumnDefinitions>
+
+        <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"">
+          <StackPanel>
+            <TextBlock Text=""🏦 PUNKTESYSTEM-ANBIETER"" Style=""{StaticResource CardTitleStyle}""/>
+            <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+            <Border x:Name=""BdPtsSb"" Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,10"">
+              <StackPanel>
+                <RadioButton x:Name=""RbPtsSb"" GroupName=""PtsSys"" Content=""Streamer.bot (Lokal / User-Variable)"" Style=""{StaticResource DarkRadio}""/>
+                <TextBlock Text=""Speichert Punkte direkt in Streamer.bot Persistent User Variables – keine externe API nötig."" Style=""{StaticResource HintStyle}"" Margin=""25,4,0,0""/>
+              </StackPanel>
+            </Border>
+
+            <Border x:Name=""BdPtsSe"" Background=""#1B1B23"" BorderBrush=""#38384A"" BorderThickness=""1"" CornerRadius=""7"" Padding=""12,10"" Margin=""0,0,0,16"">
+              <StackPanel>
+                <RadioButton x:Name=""RbPtsSe"" GroupName=""PtsSys"" Content=""StreamElements (Loyalty API)"" Style=""{StaticResource DarkRadio}""/>
+                <TextBlock Text=""Verbindet sich per Channel-ID &amp; JWT-Token mit dem StreamElements-Punktesystem."" Style=""{StaticResource HintStyle}"" Margin=""25,4,0,0""/>
+              </StackPanel>
+            </Border>
+
+            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""180""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Währungsname (heistWordPoints)""/><TextBlock Text=""Leer = Sprach-Standard (Punkte / Points)"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtWordPoints"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}""/>
+            </Grid>
+
+            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""API-Timeout in ms""/><TextBlock Text=""Zeitlimit für StreamElements-Anfragen"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtApiTimeout"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+          </StackPanel>
+        </Border>
+
+        <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
+          <DockPanel LastChildFill=""False"">
+            <StackPanel DockPanel.Dock=""Top"">
+              <TextBlock Text=""⚙️ ANBIETER-KONFIGURATION"" Style=""{StaticResource CardTitleStyle}""/>
+              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+              <TextBlock Text=""Streamer.bot Optionen"" Foreground=""#A970FF"" FontWeight=""SemiBold"" FontSize=""12"" Margin=""0,0,0,8""/>
+              <Grid Margin=""0,0,0,10""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""190""/></Grid.ColumnDefinitions>
+                <TextBlock Text=""User-Variable (heistPointsVariable)"" VerticalAlignment=""Center""/>
+                <TextBox x:Name=""TxtPtsVar"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}""/>
+              </Grid>
+              <Grid Margin=""0,0,0,14""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+                <TextBlock Text=""Startpunkte neue User"" VerticalAlignment=""Center""/>
+                <TextBox x:Name=""TxtDefPts"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+              </Grid>
+
+              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+              <TextBlock Text=""StreamElements Optionen"" Foreground=""#A970FF"" FontWeight=""SemiBold"" FontSize=""12"" Margin=""0,0,0,8""/>
+              <Grid Margin=""0,0,0,10""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""210""/></Grid.ColumnDefinitions>
+                <TextBlock Text=""Channel ID"" VerticalAlignment=""Center""/>
+                <TextBox x:Name=""TxtSeChan"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}""/>
+              </Grid>
+              <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""170""/><ColumnDefinition Width=""40""/></Grid.ColumnDefinitions>
+                <StackPanel><TextBlock Text=""JWT-Token""/><TextBlock Text=""Separat in data\streamelements_jwt.txt"" Style=""{StaticResource HintStyle}""/></StackPanel>
+                <PasswordBox x:Name=""PwdSeJwt"" Grid.Column=""1"" Style=""{StaticResource DarkPasswordBox}""/>
+                <TextBox x:Name=""TxtSeJwtPlain"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" Visibility=""Collapsed""/>
+                <Button x:Name=""BtnToggleJwt"" Grid.Column=""2"" Content=""👁"" Style=""{StaticResource DarkButton}"" Padding=""0"" Margin=""6,0,0,0""/>
+              </Grid>
+
+              <Border Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""10,8"">
+                <TextBlock Text=""🔒 Der JWT-Token wird niemals in settings.json gespeichert, sondern lokal in data\streamelements_jwt.txt."" Style=""{StaticResource HintStyle}""/>
+              </Border>
+            </StackPanel>
+
+            <Button x:Name=""BtnTestPts"" DockPanel.Dock=""Bottom"" Content=""🔌 Punktesystem testen"" Style=""{StaticResource DarkButton}""/>
+          </DockPanel>
+        </Border>
+      </Grid>
+
+      <!-- TAB 3: SPRACHE & TEXTE -->
+      <DockPanel x:Name=""TabPanel2"" Visibility=""Collapsed"">
+        <Border DockPanel.Dock=""Top"" Style=""{StaticResource CardStyle}"" Padding=""14,10"" Margin=""0,0,0,14"">
+          <DockPanel>
+            <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
+              <TextBlock Text=""Sprache (heistLanguage):"" FontWeight=""SemiBold"" VerticalAlignment=""Center"" Margin=""0,0,12,0""/>
+              <ComboBox x:Name=""CmbLang"" Style=""{StaticResource DarkComboBox}"" Width=""200"" Height=""32""/>
+            </StackPanel>
+            <StackPanel Orientation=""Horizontal"" HorizontalAlignment=""Right"">
+              <Button x:Name=""BtnLoadTemplate"" Content=""📋 Vorlage übernehmen"" Style=""{StaticResource DarkButton}"" Margin=""0,0,8,0""/>
+              <Button x:Name=""BtnResetTexts"" Content=""↺ Custom-Texte leeren"" Style=""{StaticResource DarkButton}""/>
+            </StackPanel>
+          </DockPanel>
+        </Border>
+
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width=""290""/>
+            <ColumnDefinition Width=""14""/>
+            <ColumnDefinition Width=""*""/>
+          </Grid.ColumnDefinitions>
+
+          <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"">
+            <DockPanel>
+              <TextBlock DockPanel.Dock=""Top"" Text=""📂 NACHRICHTEN-KEYS (30 TEXTE)"" Style=""{StaticResource CardTitleStyle}""/>
+              <ListBox x:Name=""ListMsgs"" Background=""#17171E"" Foreground=""#E8E8F4"" BorderBrush=""#3A3A4C"" BorderThickness=""1"" Padding=""4""/>
+            </DockPanel>
+          </Border>
+
+          <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
+            <DockPanel LastChildFill=""False"">
+              <TextBlock x:Name=""LblEditKey"" DockPanel.Dock=""Top"" Text=""✏️ EDITOR"" Style=""{StaticResource CardTitleStyle}""/>
+              <TextBox x:Name=""TxtMsgEditor"" DockPanel.Dock=""Top"" Style=""{StaticResource DarkTextBox}"" Height=""110"" TextWrapping=""Wrap"" AcceptsReturn=""True"" VerticalContentAlignment=""Top"" VerticalScrollBarVisibility=""Auto"" Margin=""0,0,0,10""/>
+              <TextBlock DockPanel.Dock=""Top"" Text=""Klickbare Platzhalter (fügt an Cursor-Position ein):"" Style=""{StaticResource HintStyle}"" Margin=""0,0,0,6""/>
+              <WrapPanel x:Name=""WrapChips"" DockPanel.Dock=""Top"" Margin=""0,0,0,10""/>
+              <Border DockPanel.Dock=""Bottom"" Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"">
+                <TextBlock x:Name=""TxtMsgPreview"" Foreground=""#C4C4DC"" FontSize=""12.5"" TextWrapping=""Wrap"" LineHeight=""19""/>
+              </Border>
+            </DockPanel>
+          </Border>
+        </Grid>
+      </DockPanel>
+
+      <!-- TAB 4: UPDATE & KANAL -->
+      <Grid x:Name=""TabPanel3"" Visibility=""Collapsed"">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width=""*""/>
+          <ColumnDefinition Width=""16""/>
+          <ColumnDefinition Width=""*""/>
+        </Grid.ColumnDefinitions>
+
+        <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"">
+          <StackPanel>
+            <TextBlock Text=""📡 UPDATE-KANAL &amp; AUTOMATIK"" Style=""{StaticResource CardTitleStyle}""/>
+            <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+            <Border x:Name=""BdChanStable"" Background=""#17171E"" BorderBrush=""#323242"" BorderThickness=""1.5"" CornerRadius=""6"" Padding=""12,10"" Margin=""0,0,0,10"">
+              <StackPanel>
+                <RadioButton x:Name=""RbChanStable"" GroupName=""UpdChan"" Content=""📦 Stable (GitHub-Releases)"" Style=""{StaticResource DarkRadio}""/>
+                <TextBlock Text=""Stabile Releases von main."" Style=""{StaticResource HintStyle}"" Margin=""24,4,0,0""/>
+              </StackPanel>
+            </Border>
+
+            <Border x:Name=""BdChanDev"" Background=""#17171E"" BorderBrush=""#9146FF"" BorderThickness=""1.5"" CornerRadius=""6"" Padding=""12,10"" Margin=""0,0,0,14"">
+              <StackPanel>
+                <RadioButton x:Name=""RbChanDev"" GroupName=""UpdChan"" Content=""🧪 Dev / Beta (dev-Branch)"" Style=""{StaticResource DarkRadio}""/>
+                <TextBlock Text=""Neueste Builds direkt vom dev-Branch."" Style=""{StaticResource HintStyle}"" Margin=""24,4,0,0""/>
+              </StackPanel>
+            </Border>
+
+            <CheckBox x:Name=""ChkAutoUpd"" Content=""Automatisch auf Updates prüfen (alle 24h)"" Style=""{StaticResource DarkCheckBox}"" Margin=""0,0,0,10""/>
+            <CheckBox x:Name=""ChkNotifyChat"" Content=""Bei neuem Update im Twitch-Chat benachrichtigen"" Style=""{StaticResource DarkCheckBox}""/>
+          </StackPanel>
+        </Border>
+
+        <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
+          <DockPanel LastChildFill=""False"">
+            <StackPanel DockPanel.Dock=""Top"">
+              <TextBlock Text=""🚀 UPDATE-STEUERUNG"" Style=""{StaticResource CardTitleStyle}""/>
+              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+              <Border x:Name=""BdUpdBanner"" Background=""#2E2414"" BorderBrush=""#F59E0B"" BorderThickness=""1.5"" CornerRadius=""6"" Padding=""12,10"" Margin=""0,0,0,12"">
+                <StackPanel>
+                  <TextBlock Text=""Installierte Version:"" Style=""{StaticResource HintStyle}""/>
+                  <TextBlock x:Name=""TxtUpdBannerVer"" Text=""v3.0.0-dev (DEV)"" FontSize=""15"" FontWeight=""Bold"" Foreground=""#FCD34D"" Margin=""0,2,0,4""/>
+                  <TextBlock x:Name=""TxtUpdBannerRemote"" Text=""Remote-Version: wird geprüft..."" Foreground=""#FCD34D"" FontSize=""12"" Margin=""0,0,0,2""/>
+                  <TextBlock x:Name=""TxtUpdBannerStatus"" Text=""Automatischer Abgleich mit GitHub läuft..."" Foreground=""#FDE68A"" FontSize=""12"" TextWrapping=""Wrap""/>
+                </StackPanel>
+              </Border>
+
+              <Button x:Name=""BtnCheckNow"" Content=""🔍 Jetzt auf Updates prüfen"" Style=""{StaticResource DarkButton}"" Margin=""0,0,0,8""/>
+              <Button x:Name=""BtnDlUpdate"" Content=""⬇️ Update herunterladen (update.sb)"" Style=""{StaticResource PrimaryButton}"" Margin=""0,0,0,8""/>
+              <Button x:Name=""BtnRollback"" Content=""⏪ Rollback auf letztes Stable-Release"" Style=""{StaticResource AmberButton}"" Margin=""0,0,0,8""/>
+              <Button x:Name=""BtnOpenUpdDir"" Content=""📂 Update-Ordner öffnen"" Style=""{StaticResource DarkButton}""/>
+            </StackPanel>
+
+            <TextBlock DockPanel.Dock=""Bottom"" Text=""Ablage: plugins\sbot_bankheist\updates\&lt;ver|dev-sha&gt;\update.sb"" Style=""{StaticResource HintStyle}""/>
+          </DockPanel>
+        </Border>
+      </Grid>
+
+      <!-- TAB 5: SYSTEM & STATUS -->
+      <Grid x:Name=""TabPanel4"" Visibility=""Collapsed"">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width=""*""/>
+          <ColumnDefinition Width=""16""/>
+          <ColumnDefinition Width=""*""/>
+        </Grid.ColumnDefinitions>
+
+        <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"">
+          <DockPanel LastChildFill=""False"">
+            <StackPanel DockPanel.Dock=""Top"">
+              <DockPanel Margin=""0,0,0,8"">
+                <TextBlock Text=""📡 LIVE-STATUS &amp; NOTFALL-STEUERUNG"" Foreground=""#D7C2FF"" FontWeight=""Bold"" FontSize=""12.5"" VerticalAlignment=""Center""/>
+                <StackPanel DockPanel.Dock=""Right"" Orientation=""Horizontal"" HorizontalAlignment=""Right"" VerticalAlignment=""Center"">
+                  <Ellipse x:Name=""EllLiveDot"" Width=""8"" Height=""8"" Fill=""#22C55E"" Margin=""0,0,6,0""/>
+                  <TextBlock x:Name=""TxtLiveBadge"" Text=""BEREIT"" Foreground=""#4ADE80"" FontSize=""11.5"" FontWeight=""Bold""/>
+                </StackPanel>
+              </DockPanel>
+              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+              <Border Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"" Margin=""0,0,0,10"">
+                <TextBlock x:Name=""TxtLiveBox"" Foreground=""#E8E8F4"" FontSize=""12.5"" TextWrapping=""Wrap"" LineHeight=""20""/>
+              </Border>
+
+              <TextBlock Text=""Join-Timer GUID (heistJoinTimerId)"" Margin=""0,0,0,3""/>
+              <TextBox x:Name=""TxtJoinTimer"" Style=""{StaticResource DarkTextBox}"" FontFamily=""Consolas"" FontSize=""11.5"" Margin=""0,0,0,8""/>
+
+              <TextBlock Text=""Cooldown-Timer GUID (heistCooldownTimerId)"" Margin=""0,0,0,3""/>
+              <TextBox x:Name=""TxtCdTimer"" Style=""{StaticResource DarkTextBox}"" FontFamily=""Consolas"" FontSize=""11.5"" Margin=""0,0,0,10""/>
+
+              <Button x:Name=""BtnRunSetup"" Content=""⚙️ Setup / Timer-Intervalle synchronisieren"" Style=""{StaticResource DarkButton}"" Margin=""0,0,0,8""/>
+              <Button x:Name=""BtnResetCd"" Content=""⏱️ Cooldown sofort zurücksetzen"" Style=""{StaticResource AmberButton}"" Margin=""0,0,0,8""/>
+              <Button x:Name=""BtnAbortLobby"" Content=""🛑 Laufende Lobby abbrechen &amp; Einsätze erstatten"" Style=""{StaticResource DangerButton}""/>
+            </StackPanel>
+
+            <TextBlock DockPanel.Dock=""Bottom"" Text=""Hinweis: Änderungen werden nach Klick auf „Speichern“ sofort von allen laufenden Actions übernommen."" Style=""{StaticResource HintStyle}""/>
+          </DockPanel>
+        </Border>
+
+        <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
+          <DockPanel LastChildFill=""False"">
+            <StackPanel DockPanel.Dock=""Top"">
+              <TextBlock Text=""🛠️ DIAGNOSE, DEBUG &amp; ABLAGE"" Style=""{StaticResource CardTitleStyle}""/>
+              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+
+              <CheckBox x:Name=""ChkDebug"" Content=""Erweitertes Debug-Logging im Streamer.bot-Log aktivieren"" Style=""{StaticResource DarkCheckBox}"" Margin=""0,0,0,14""/>
+
+              <Border Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"" Margin=""0,0,0,14"">
+                <TextBlock Text=""💾 Einheitliche Plugin-Ablagestruktur:&#10;• settings.json: plugins\sbot_bankheist\data\settings.json&#10;• Auto-Backups: plugins\sbot_bankheist\data\backups\ (letzte 10)&#10;• StreamElements JWT: plugins\sbot_bankheist\data\streamelements_jwt.txt&#10;• GitHub Token: plugins\sbot_bankheist\data\github_token.txt&#10;• Updates: plugins\sbot_bankheist\updates\&lt;ver|dev-sha&gt;\"" Style=""{StaticResource HintStyle}"" LineHeight=""18""/>
+              </Border>
+            </StackPanel>
+
+            <StackPanel DockPanel.Dock=""Bottom"">
+              <Grid Margin=""0,0,0,8"">
+                <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/> <ColumnDefinition Width=""10""/> <ColumnDefinition Width=""*""/></Grid.ColumnDefinitions>
+                <Button x:Name=""BtnOpenPluginDir"" Grid.Column=""0"" Content=""📂 Plugin-Ordner"" Style=""{StaticResource DarkButton}""/>
+                <Button x:Name=""BtnOpenDataDir"" Grid.Column=""2"" Content=""📁 Data-Ordner"" Style=""{StaticResource DarkButton}""/>
+              </Grid>
+              <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/> <ColumnDefinition Width=""10""/> <ColumnDefinition Width=""*""/></Grid.ColumnDefinitions>
+                <Button x:Name=""BtnOpenBackupsDir"" Grid.Column=""0"" Content=""🗂️ Backups-Ordner"" Style=""{StaticResource DarkButton}""/>
+                <Button x:Name=""BtnMigrate"" Grid.Column=""2"" Content=""📋 Legacy-Migration"" Style=""{StaticResource AmberButton}""/>
+              </Grid>
+            </StackPanel>
+          </DockPanel>
+        </Border>
+      </Grid>
+
+      <!-- TAB 6: CHANGELOG -->
+      <Grid x:Name=""TabPanel5"" Visibility=""Collapsed"">
+        <Border Style=""{StaticResource CardStyle}"">
+          <DockPanel LastChildFill=""True"">
+            <DockPanel DockPanel.Dock=""Top"" Margin=""0,0,0,8"">
+              <TextBlock Text=""📜 LETZTE FIXES &amp; ÄNDERUNGEN (GITHUB)"" Foreground=""#D7C2FF"" FontWeight=""Bold"" FontSize=""12.5"" VerticalAlignment=""Center""/>
+              <StackPanel DockPanel.Dock=""Right"" Orientation=""Horizontal"" HorizontalAlignment=""Right"">
+                <Button x:Name=""BtnLogDev"" Content=""🧪 Dev-Commits"" Style=""{StaticResource DarkButton}"" Padding=""10,5"" Margin=""0,0,6,0""/>
+                <Button x:Name=""BtnLogStable"" Content=""📦 Releases"" Style=""{StaticResource DarkButton}"" Padding=""10,5"" Margin=""0,0,10,0""/>
+                <Button x:Name=""BtnLogRefresh"" Content=""🔄 Aktualisieren"" Style=""{StaticResource DarkButton}"" Padding=""10,5"" Margin=""0,0,6,0""/>
+                <Button x:Name=""BtnLogOpenGitHub"" Content=""🌐 Auf GitHub öffnen"" Style=""{StaticResource DarkButton}"" Padding=""10,5""/>
+              </StackPanel>
+            </DockPanel>
+            <Border DockPanel.Dock=""Top"" Height=""1"" Background=""#30303E"" Margin=""0,0,0,10""/>
+            <TextBlock x:Name=""TxtChangelogMeta"" DockPanel.Dock=""Top"" Text=""Klicke auf „Aktualisieren“ oder wechsle die Ansicht, um die letzten Fixes aus GitHub zu laden."" Style=""{StaticResource HintStyle}"" Margin=""0,0,0,10""/>
+            <ScrollViewer VerticalScrollBarVisibility=""Auto"" HorizontalScrollBarVisibility=""Disabled"">
+              <StackPanel x:Name=""PnlChangelogList"" Margin=""0,0,4,0""/>
+            </ScrollViewer>
+          </DockPanel>
+        </Border>
+      </Grid>
+    </Grid>
+  </DockPanel>
+</Window>";
+    }
+
+    private Window BuildSettingsWindow()
+    {
+        Window win = (Window)XamlReader.Parse(BuildSettingsXaml());
+        BankheistSettings working = GetLoadedSettings().Clone();
+        string workingJwt = GetStreamElementsJwt();
+
+        win.Title = $"Bankheist Settings — v{ScriptVersion} ({working.UpdateChannel.ToUpperInvariant()})";
+        ImageSource vaultIcon = CreateVaultWindowIcon();
+        if (vaultIcon != null)
+            win.Icon = vaultIcon;
+        win.SourceInitialized += delegate
+        {
+            TryEnableDarkTitleBar(new WindowInteropHelper(win).Handle);
+        };
+
+        // Helper for brush creation
+        Func<byte, byte, byte, SolidColorBrush> brush = delegate(byte r, byte g, byte b)
+        {
+            return new SolidColorBrush(Color.FromRgb(r, g, b));
+        };
+
+        // Find controls
+        var txtVerBadge = (TextBlock)win.FindName("TxtVerBadge");
+        var bdChanBadge = (Border)win.FindName("BdChanBadge");
+        var txtChanBadge = (TextBlock)win.FindName("TxtChanBadge");
+        var txtStatus = (TextBlock)win.FindName("TxtStatus");
+
+        var navBtns = new Button[]
+        {
+            (Button)win.FindName("NavBtn0"),
+            (Button)win.FindName("NavBtn1"),
+            (Button)win.FindName("NavBtn2"),
+            (Button)win.FindName("NavBtn3"),
+            (Button)win.FindName("NavBtn4"),
+            (Button)win.FindName("NavBtn5")
+        };
+        var tabPanels = new UIElement[]
+        {
+            (UIElement)win.FindName("TabPanel0"),
+            (UIElement)win.FindName("TabPanel1"),
+            (UIElement)win.FindName("TabPanel2"),
+            (UIElement)win.FindName("TabPanel3"),
+            (UIElement)win.FindName("TabPanel4"),
+            (UIElement)win.FindName("TabPanel5")
+        };
+
+        Action onChangelogTabSelected = null;
+
+        Action<int> selectTab = delegate(int idx)
+        {
+            for (int i = 0; i < tabPanels.Length; i++)
+            {
+                bool active = (i == idx);
+                tabPanels[i].Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+                navBtns[i].Foreground = active ? brush(255, 255, 255) : brush(154, 154, 176);
+                navBtns[i].Background = active ? brush(34, 29, 49) : Brushes.Transparent;
+                navBtns[i].BorderBrush = active ? brush(145, 70, 255) : Brushes.Transparent;
+                navBtns[i].FontWeight = active ? FontWeights.Bold : FontWeights.Medium;
+            }
+            if (idx == 5 && onChangelogTabSelected != null)
+                onChangelogTabSelected();
+        };
+        for (int i = 0; i < navBtns.Length; i++)
+        {
+            int target = i;
+            navBtns[i].Click += delegate { selectTab(target); };
+        }
+        selectTab(0);
+
+        // Tab 1 Sub-Navigation (Allgemein / Erweitert - Live-Variablen-Editor)
+        var tab1SubBtns = new Button[]
+        {
+            (Button)win.FindName("Tab1SubBtn0"),
+            (Button)win.FindName("Tab1SubBtn1")
+        };
+        var tab1SubPanels = new UIElement[]
+        {
+            (UIElement)win.FindName("Tab1SubPanel0"),
+            (UIElement)win.FindName("Tab1SubPanel1")
+        };
+
+        var cmbVarCat = (ComboBox)win.FindName("CmbVarCat");
+        var txtVarSearch = (TextBox)win.FindName("TxtVarSearch");
+        var btnVarReload = (Button)win.FindName("BtnVarReload");
+        var listPluginVars = (ListBox)win.FindName("ListPluginVars");
+        var txtVarSelKey = (TextBlock)win.FindName("TxtVarSelKey");
+        var txtVarSelDesc = (TextBlock)win.FindName("TxtVarSelDesc");
+        var pnlVarEditInt = (StackPanel)win.FindName("PnlVarEditInt");
+        var txtVarIntVal = (TextBox)win.FindName("TxtVarIntVal");
+        var btnVarMinus10 = (Button)win.FindName("BtnVarMinus10");
+        var btnVarMinus1 = (Button)win.FindName("BtnVarMinus1");
+        var btnVarPlus1 = (Button)win.FindName("BtnVarPlus1");
+        var btnVarPlus10 = (Button)win.FindName("BtnVarPlus10");
+        var btnVarZero = (Button)win.FindName("BtnVarZero");
+        var pnlVarEditBool = (StackPanel)win.FindName("PnlVarEditBool");
+        var btnVarBoolTrue = (Button)win.FindName("BtnVarBoolTrue");
+        var btnVarBoolFalse = (Button)win.FindName("BtnVarBoolFalse");
+        var pnlVarEditStr = (StackPanel)win.FindName("PnlVarEditStr");
+        var txtVarStrVal = (TextBox)win.FindName("TxtVarStrVal");
+        var btnVarApply = (Button)win.FindName("BtnVarApply");
+        var btnVarReset = (Button)win.FindName("BtnVarReset");
+        var btnVarUnset = (Button)win.FindName("BtnVarUnset");
+        var txtCustomVarKey = (TextBox)win.FindName("TxtCustomVarKey");
+        var cmbCustomVarType = (ComboBox)win.FindName("CmbCustomVarType");
+        var txtCustomVarVal = (TextBox)win.FindName("TxtCustomVarVal");
+        var btnCustomVarApply = (Button)win.FindName("BtnCustomVarApply");
+
+        cmbCustomVarType.Items.Add("string");
+        cmbCustomVarType.Items.Add("int");
+        cmbCustomVarType.Items.Add("long");
+        cmbCustomVarType.Items.Add("bool");
+        cmbCustomVarType.SelectedIndex = 0;
+
+        PluginVarDescriptor[] allPluginVars = GetKnownPluginVariables();
+        List<PluginVarDescriptor> filteredPluginVars = new List<PluginVarDescriptor>();
+        bool pluginVarBoolDraft = false;
+        bool suppressPluginVarCatChange = false;
+
+        Func<byte, byte, byte, SolidColorBrush> tab1Brush = delegate(byte r, byte g, byte b)
+        {
+            return new SolidColorBrush(Color.FromRgb(r, g, b));
+        };
+
+        Action rebuildPluginVarCategories = delegate
+        {
+            suppressPluginVarCatChange = true;
+            string prevCat = cmbVarCat.SelectedItem != null ? cmbVarCat.SelectedItem.ToString() : "Alle Kategorien";
+            cmbVarCat.Items.Clear();
+            cmbVarCat.Items.Add("Alle Kategorien");
+            var seenCats = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < allPluginVars.Length; i++)
+            {
+                string c = allPluginVars[i].Category;
+                if (!string.IsNullOrEmpty(c) && !seenCats.ContainsKey(c)) { seenCats[c] = true; cmbVarCat.Items.Add(c); }
+            }
+            int catIdx = 0;
+            for (int i = 0; i < cmbVarCat.Items.Count; i++)
+            {
+                if (string.Equals(cmbVarCat.Items[i].ToString(), prevCat, StringComparison.OrdinalIgnoreCase))
+                {
+                    catIdx = i;
+                    break;
+                }
+            }
+            cmbVarCat.SelectedIndex = catIdx;
+            suppressPluginVarCatChange = false;
+        };
+        rebuildPluginVarCategories();
+
+        Action<bool> updatePluginVarBoolDraftUi = delegate(bool val)
+        {
+            pluginVarBoolDraft = val;
+            btnVarBoolTrue.Opacity = val ? 1.0 : 0.45;
+            btnVarBoolFalse.Opacity = val ? 0.45 : 1.0;
+        };
+
+        Action loadSelectedPluginVarIntoEditor = delegate
+        {
+            int idx = listPluginVars.SelectedIndex;
+            if (idx < 0 || idx >= filteredPluginVars.Count) return;
+            PluginVarDescriptor d = filteredPluginVars[idx];
+            string curVal = ReadLivePluginVariable(d.Key, d.Type, d.Persisted);
+            string persistTag = d.Persisted ? "" : "  [TEMP]";
+            txtVarSelKey.Text = d.Key + "  [" + d.Type.ToUpperInvariant() + "]" + persistTag;
+            txtVarSelDesc.Text = d.Description;
+            bool isNum = d.Type == "int" || d.Type == "long";
+            pnlVarEditInt.Visibility = isNum ? Visibility.Visible : Visibility.Collapsed;
+            pnlVarEditBool.Visibility = d.Type == "bool" ? Visibility.Visible : Visibility.Collapsed;
+            pnlVarEditStr.Visibility = (!isNum && d.Type != "bool") ? Visibility.Visible : Visibility.Collapsed;
+            if (isNum) txtVarIntVal.Text = string.IsNullOrEmpty(curVal) ? "0" : curVal;
+            else if (d.Type == "bool") updatePluginVarBoolDraftUi(string.Equals(curVal, "true", StringComparison.OrdinalIgnoreCase));
+            else txtVarStrVal.Text = curVal;
+        };
+
+        Action<bool> refreshPluginVarsList = delegate(bool reloadDescriptors)
+        {
+            if (reloadDescriptors)
+            {
+                allPluginVars = GetKnownPluginVariables();
+                rebuildPluginVarCategories();
+            }
+            string prevKey = (listPluginVars.SelectedIndex >= 0 && listPluginVars.SelectedIndex < filteredPluginVars.Count)
+                ? filteredPluginVars[listPluginVars.SelectedIndex].Key : null;
+            string cat = cmbVarCat.SelectedItem != null ? cmbVarCat.SelectedItem.ToString() : "Alle Kategorien";
+            string q = (txtVarSearch.Text ?? "").Trim().ToLowerInvariant();
+            filteredPluginVars.Clear();
+            listPluginVars.Items.Clear();
+            int selIdx = -1;
+            for (int i = 0; i < allPluginVars.Length; i++)
+            {
+                PluginVarDescriptor d = allPluginVars[i];
+                if (cat != "Alle Kategorien" && !string.Equals(d.Category, cat, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!string.IsNullOrEmpty(q) &&
+                    d.Key.ToLowerInvariant().IndexOf(q, StringComparison.Ordinal) < 0 &&
+                    d.Description.ToLowerInvariant().IndexOf(q, StringComparison.Ordinal) < 0) continue;
+                filteredPluginVars.Add(d);
+                string liveVal = ReadLivePluginVariable(d.Key, d.Type, d.Persisted);
+                string shortVal = liveVal.Length > 28 ? (liveVal.Substring(0, 25) + "...") : liveVal;
+                string tag = d.Type == "int" ? "[INT] " : (d.Type == "long" ? "[LONG]" : (d.Type == "bool" ? "[BOOL]" : "[STR] "));
+                string tempTag = d.Persisted ? "" : "[TEMP] ";
+                listPluginVars.Items.Add(tag + " " + tempTag + d.Key + "  =  " + (string.IsNullOrEmpty(shortVal) ? "\"\"" : shortVal));
+                if (prevKey != null && string.Equals(prevKey, d.Key, StringComparison.OrdinalIgnoreCase))
+                    selIdx = filteredPluginVars.Count - 1;
+            }
+            if (selIdx >= 0) listPluginVars.SelectedIndex = selIdx;
+            else if (listPluginVars.Items.Count > 0) listPluginVars.SelectedIndex = 0;
+            loadSelectedPluginVarIntoEditor();
+        };
+
+        Action<int> selectTab1Sub = delegate(int idx)
+        {
+            for (int i = 0; i < tab1SubPanels.Length; i++)
+            {
+                bool active = (i == idx);
+                tab1SubPanels[i].Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+                tab1SubBtns[i].Background = active ? tab1Brush(46, 34, 72) : tab1Brush(42, 42, 56);
+                tab1SubBtns[i].BorderBrush = active ? tab1Brush(145, 70, 255) : tab1Brush(66, 66, 86);
+                tab1SubBtns[i].Foreground = active ? tab1Brush(215, 194, 255) : tab1Brush(220, 220, 235);
+            }
+            if (idx == 1) refreshPluginVarsList(true);
+        };
+        tab1SubBtns[0].Click += delegate { selectTab1Sub(0); };
+        tab1SubBtns[1].Click += delegate { selectTab1Sub(1); };
+        selectTab1Sub(0);
+
+        cmbVarCat.SelectionChanged += delegate { if (!suppressPluginVarCatChange) refreshPluginVarsList(false); };
+        txtVarSearch.TextChanged += delegate { refreshPluginVarsList(false); };
+        btnVarReload.Click += delegate { refreshPluginVarsList(true); txtStatus.Text = "🔄 Alle Live-Variablen frisch aus Streamer.bot geladen."; };
+        listPluginVars.SelectionChanged += delegate { loadSelectedPluginVarIntoEditor(); };
+
+        Action<long> stepPluginVarNum = delegate(long delta)
+        {
+            long cur;
+            long.TryParse((txtVarIntVal.Text ?? "").Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out cur);
+            txtVarIntVal.Text = (cur + delta).ToString(CultureInfo.InvariantCulture);
+        };
+        btnVarMinus10.Click += delegate { stepPluginVarNum(-10); };
+        btnVarMinus1.Click += delegate { stepPluginVarNum(-1); };
+        btnVarPlus1.Click += delegate { stepPluginVarNum(1); };
+        btnVarPlus10.Click += delegate { stepPluginVarNum(10); };
+        btnVarZero.Click += delegate { txtVarIntVal.Text = "0"; };
+        btnVarBoolTrue.Click += delegate { updatePluginVarBoolDraftUi(true); };
+        btnVarBoolFalse.Click += delegate { updatePluginVarBoolDraftUi(false); };
+
+        btnVarApply.Click += delegate
+        {
+            int idx = listPluginVars.SelectedIndex;
+            if (idx < 0 || idx >= filteredPluginVars.Count) return;
+            PluginVarDescriptor d = filteredPluginVars[idx];
+            bool isNum = d.Type == "int" || d.Type == "long";
+            string raw = isNum ? txtVarIntVal.Text : (d.Type == "bool" ? (pluginVarBoolDraft ? "true" : "false") : txtVarStrVal.Text);
+            string err;
+            if (WriteLivePluginVariable(d.Key, d.Type, raw, d.Persisted, out err))
+            {
+                refreshPluginVarsList(false);
+                txtStatus.Text = "✅ Live gesetzt: " + d.Key + " = " + raw;
+            }
+            else
+            {
+                txtStatus.Text = "⚠️ Fehler: " + err;
+            }
+        };
+        btnVarReset.Click += delegate
+        {
+            int idx = listPluginVars.SelectedIndex;
+            if (idx < 0 || idx >= filteredPluginVars.Count) return;
+            PluginVarDescriptor d = filteredPluginVars[idx];
+            string err;
+            if (WriteLivePluginVariable(d.Key, d.Type, d.DefaultValue, d.Persisted, out err))
+            {
+                refreshPluginVarsList(false);
+                txtStatus.Text = "↺ Auf Standard zurückgesetzt: " + d.Key + " = " + d.DefaultValue;
+            }
+        };
+        btnVarUnset.Click += delegate
+        {
+            int idx = listPluginVars.SelectedIndex;
+            if (idx < 0 || idx >= filteredPluginVars.Count) return;
+            PluginVarDescriptor d = filteredPluginVars[idx];
+            try
+            {
+                CPH.UnsetGlobalVar(d.Key, d.Persisted);
+                refreshPluginVarsList(false);
+                txtStatus.Text = "🗑️ Variable gelöscht (Unset): " + d.Key;
+            }
+            catch (Exception ex) { txtStatus.Text = "⚠️ Unset fehlgeschlagen: " + SanitizeLogText(ex.Message); }
+        };
+        btnCustomVarApply.Click += delegate
+        {
+            string k = (txtCustomVarKey.Text ?? "").Trim();
+            string t = cmbCustomVarType.SelectedItem != null ? cmbCustomVarType.SelectedItem.ToString() : "string";
+            string v = txtCustomVarVal.Text ?? "";
+            string err;
+            if (WriteLivePluginVariable(k, t, v, true, out err))
+            {
+                refreshPluginVarsList(true);
+                txtStatus.Text = "✅ Freie Variable live gesetzt: " + k + " (" + t + ") = " + v;
+            }
+            else
+            {
+                txtStatus.Text = "⚠️ " + err;
+            }
+        };
+
+        Action<string> applyChanBadge = delegate(string ch)
+        {
+            bool isDev = string.Equals(ch, "dev", StringComparison.OrdinalIgnoreCase);
+            txtVerBadge.Text = "v" + ScriptVersion;
+            txtChanBadge.Text = "CHANNEL: " + (isDev ? "DEV" : "STABLE");
+            txtChanBadge.Foreground = isDev ? brush(251, 191, 36) : brush(74, 222, 128);
+            bdChanBadge.Background = isDev ? brush(58, 43, 18) : brush(20, 50, 34);
+            bdChanBadge.BorderBrush = isDev ? brush(180, 116, 9) : brush(34, 197, 94);
+        };
+        applyChanBadge(working.UpdateChannel);
+        txtStatus.Text = "Bereit  •  " + FormatChatSafePath(GetSettingsFilePath(), false);
+
+        // Tab 1 controls
+        var txtMinBet = (TextBox)win.FindName("TxtMinBet");
+        var txtMaxBet = (TextBox)win.FindName("TxtMaxBet");
+        var txtMinPart = (TextBox)win.FindName("TxtMinPart");
+        var txtMult = (TextBox)win.FindName("TxtMult");
+        var txtJoinTime = (TextBox)win.FindName("TxtJoinTime");
+        var txtCooldown = (TextBox)win.FindName("TxtCooldown");
+        var sldBc = (Slider)win.FindName("SldChanceBc");
+        var sldMod = (Slider)win.FindName("SldChanceMod");
+        var sldVip = (Slider)win.FindName("SldChanceVip");
+        var sldUser = (Slider)win.FindName("SldChanceUser");
+        var lblBc = (TextBlock)win.FindName("LblChanceBc");
+        var lblMod = (TextBlock)win.FindName("LblChanceMod");
+        var lblVip = (TextBlock)win.FindName("LblChanceVip");
+        var lblUser = (TextBlock)win.FindName("LblChanceUser");
+        var txtCalcPreview = (TextBlock)win.FindName("TxtCalcPreview");
+
+        // Tab 2 controls
+        var rbPtsSb = (RadioButton)win.FindName("RbPtsSb");
+        var rbPtsSe = (RadioButton)win.FindName("RbPtsSe");
+        var txtWordPoints = (TextBox)win.FindName("TxtWordPoints");
+        var txtApiTimeout = (TextBox)win.FindName("TxtApiTimeout");
+        var txtPtsVar = (TextBox)win.FindName("TxtPtsVar");
+        var txtDefPts = (TextBox)win.FindName("TxtDefPts");
+        var txtSeChan = (TextBox)win.FindName("TxtSeChan");
+        var pwdSeJwt = (PasswordBox)win.FindName("PwdSeJwt");
+        var txtSeJwtPlain = (TextBox)win.FindName("TxtSeJwtPlain");
+        var btnToggleJwt = (Button)win.FindName("BtnToggleJwt");
+        var btnTestPts = (Button)win.FindName("BtnTestPts");
+
+        // Tab 3 controls
+        var cmbLang = (ComboBox)win.FindName("CmbLang");
+        var btnLoadTemplate = (Button)win.FindName("BtnLoadTemplate");
+        var btnResetTexts = (Button)win.FindName("BtnResetTexts");
+        var listMsgs = (ListBox)win.FindName("ListMsgs");
+        var lblEditKey = (TextBlock)win.FindName("LblEditKey");
+        var txtMsgEditor = (TextBox)win.FindName("TxtMsgEditor");
+        var wrapChips = (WrapPanel)win.FindName("WrapChips");
+        var txtMsgPreview = (TextBlock)win.FindName("TxtMsgPreview");
+
+        // Tab 4 controls
+        var bdUpdBanner = (Border)win.FindName("BdUpdBanner");
+        var txtUpdBannerVer = (TextBlock)win.FindName("TxtUpdBannerVer");
+        var txtUpdBannerRemote = (TextBlock)win.FindName("TxtUpdBannerRemote");
+        var txtUpdBannerStatus = (TextBlock)win.FindName("TxtUpdBannerStatus");
+        bool isWindowClosed = false;
+        win.Closed += delegate { isWindowClosed = true; };
+        bool suppressChanCheck = false;
+        var rbChanStable = (RadioButton)win.FindName("RbChanStable");
+        var rbChanDev = (RadioButton)win.FindName("RbChanDev");
+        var chkAutoUpd = (CheckBox)win.FindName("ChkAutoUpd");
+        var chkNotifyChat = (CheckBox)win.FindName("ChkNotifyChat");
+        var btnCheckNow = (Button)win.FindName("BtnCheckNow");
+        var btnDlUpdate = (Button)win.FindName("BtnDlUpdate");
+        var btnRollback = (Button)win.FindName("BtnRollback");
+        var btnOpenUpdDir = (Button)win.FindName("BtnOpenUpdDir");
+
+        // Tab 5 controls
+        var txtJoinTimer = (TextBox)win.FindName("TxtJoinTimer");
+        var txtCdTimer = (TextBox)win.FindName("TxtCdTimer");
+        var chkDebug = (CheckBox)win.FindName("ChkDebug");
+        var btnOpenPluginDir = (Button)win.FindName("BtnOpenPluginDir");
+        var btnMigrate = (Button)win.FindName("BtnMigrate");
+        var txtLiveBox = (TextBlock)win.FindName("TxtLiveBox");
+        var btnRunSetup = (Button)win.FindName("BtnRunSetup");
+        var btnResetCd = (Button)win.FindName("BtnResetCd");
+        var btnAbortLobby = (Button)win.FindName("BtnAbortLobby");
+
+        // Footer buttons
+        var btnDefaults = (Button)win.FindName("BtnDefaults");
+        var btnCancel = (Button)win.FindName("BtnCancel");
+        var btnSave = (Button)win.FindName("BtnSave");
+
+        string[] langCodes = new string[] { "de", "en", "es", "fr", "pt-br", "tr", "nl", "pl", "custom" };
+        foreach (string lc in langCodes) cmbLang.Items.Add(lc);
+        foreach (string k in MessageKeys) listMsgs.Items.Add(k);
+
+        bool jwtVisible = false;
+        Func<string> getCurrentJwt = delegate { return jwtVisible ? (txtSeJwtPlain.Text ?? "") : (pwdSeJwt.Password ?? ""); };
+
+        Action updateCalcPreview = delegate
+        {
+            long maxB = TryConvertToLong(txtMaxBet.Text, out long parsedMax) ? Math.Max(1, parsedMax) : 2000;
+            double mult = TryConvertToDouble(txtMult.Text, out double parsedMult) && parsedMult > 0 ? parsedMult : 1.8;
+            long exWin = CalculatePayout(500, mult);
+            long maxWin = CalculatePayout(maxB, mult);
+            txtCalcPreview.Text = $"📊 Live-Rechenbeispiel:\n" +
+                                  $"500 Einsatz × {mult.ToString("0.00", CultureInfo.InvariantCulture)} = {exWin} Auszahlung (+{exWin - 500} Gewinn)\n" +
+                                  $"Max ({maxB}) → {maxWin} Auszahlung (+{maxWin - maxB} Gewinn)";
+        };
+
+        var bdPtsSb = (Border)win.FindName("BdPtsSb");
+        var bdPtsSe = (Border)win.FindName("BdPtsSe");
+        var bdChanStable = (Border)win.FindName("BdChanStable");
+        var bdChanDev = (Border)win.FindName("BdChanDev");
+
+        Action<Border, bool> styleRadioCard = delegate(Border bd, bool selected)
+        {
+            if (bd == null) return;
+            bd.BorderBrush = selected ? brush(145, 70, 255) : brush(56, 56, 74);
+            bd.Background = selected ? brush(36, 30, 52) : brush(27, 27, 35);
+        };
+
+        Action updateProviderState = delegate
+        {
+            bool isSe = rbPtsSe.IsChecked == true;
+            txtPtsVar.IsEnabled = !isSe;
+            txtDefPts.IsEnabled = !isSe;
+            txtSeChan.IsEnabled = isSe;
+            pwdSeJwt.IsEnabled = isSe;
+            txtSeJwtPlain.IsEnabled = isSe;
+            btnToggleJwt.IsEnabled = isSe;
+            styleRadioCard(bdPtsSb, !isSe);
+            styleRadioCard(bdPtsSe, isSe);
+        };
+
+        Action updateChannelCards = delegate
+        {
+            bool isDev = rbChanDev.IsChecked == true;
+            styleRadioCard(bdChanStable, !isDev);
+            styleRadioCard(bdChanDev, isDev);
+        };
+
+        var ellLiveDot = (System.Windows.Shapes.Ellipse)win.FindName("EllLiveDot");
+        var txtLiveBadge = (TextBlock)win.FindName("TxtLiveBadge");
+
+        Action refreshLiveStatus = delegate
+        {
+            GetLiveStatusInfo(out string badgeText, out string stateCode, out string detailsText);
+            txtLiveBox.Text = detailsText;
+            if (txtLiveBadge != null) txtLiveBadge.Text = badgeText;
+            if (ellLiveDot != null && txtLiveBadge != null)
+            {
+                if (stateCode == "executing")
+                {
+                    ellLiveDot.Fill = brush(56, 189, 248);
+                    txtLiveBadge.Foreground = brush(125, 211, 252);
+                }
+                else if (stateCode == "active")
+                {
+                    ellLiveDot.Fill = brush(145, 70, 255);
+                    txtLiveBadge.Foreground = brush(196, 155, 255);
+                }
+                else if (stateCode == "cooldown")
+                {
+                    ellLiveDot.Fill = brush(245, 158, 11);
+                    txtLiveBadge.Foreground = brush(251, 191, 36);
+                }
+                else
+                {
+                    ellLiveDot.Fill = brush(34, 197, 94);
+                    txtLiveBadge.Foreground = brush(74, 222, 128);
+                }
+            }
+        };
+
+        Action<BankheistSettings> bindToUi = delegate(BankheistSettings s)
+        {
+            txtMinBet.Text = s.MinBet.ToString(CultureInfo.InvariantCulture);
+            txtMaxBet.Text = s.MaxBet.ToString(CultureInfo.InvariantCulture);
+            txtMinPart.Text = s.MinParticipants.ToString(CultureInfo.InvariantCulture);
+            txtMult.Text = s.WinMultiplier.ToString("0.00", CultureInfo.InvariantCulture);
+            txtJoinTime.Text = s.JoinTime.ToString(CultureInfo.InvariantCulture);
+            txtCooldown.Text = s.Cooldown.ToString(CultureInfo.InvariantCulture);
+
+            sldBc.Value = ClampPercentage(s.ChanceBroadcaster);
+            sldMod.Value = ClampPercentage(s.ChanceMod);
+            sldVip.Value = ClampPercentage(s.ChanceVip);
+            sldUser.Value = ClampPercentage(s.ChanceUser);
+            lblBc.Text = ((int)sldBc.Value) + " %";
+            lblMod.Text = ((int)sldMod.Value) + " %";
+            lblVip.Text = ((int)sldVip.Value) + " %";
+            lblUser.Text = ((int)sldUser.Value) + " %";
+            updateCalcPreview();
+
+            rbPtsSe.IsChecked = s.PointsSystem == "streamelements";
+            rbPtsSb.IsChecked = s.PointsSystem != "streamelements";
+            txtWordPoints.Text = s.WordPoints ?? "";
+            txtApiTimeout.Text = s.PointsApiTimeoutMs.ToString(CultureInfo.InvariantCulture);
+            txtPtsVar.Text = s.PointsVariable ?? "points";
+            txtDefPts.Text = s.DefaultPoints.ToString(CultureInfo.InvariantCulture);
+            txtSeChan.Text = s.StreamElementsChannelId ?? "";
+            updateProviderState();
+
+            cmbLang.SelectedItem = NormalizeLanguage(s.Language);
+            suppressChanCheck = true;
+            rbChanDev.IsChecked = s.UpdateChannel == "dev";
+            rbChanStable.IsChecked = s.UpdateChannel != "dev";
+            updateChannelCards();
+            suppressChanCheck = false;
+            chkAutoUpd.IsChecked = s.CheckForUpdates;
+            chkNotifyChat.IsChecked = s.UpdateNotifyChat;
+            txtUpdBannerVer.Text = $"v{ScriptVersion} ({s.UpdateChannel.ToUpperInvariant()})";
+
+            txtJoinTimer.Text = s.JoinTimerId ?? "";
+            txtCdTimer.Text = s.CooldownTimerId ?? "";
+            chkDebug.IsChecked = s.DebugApiErrors;
+            refreshLiveStatus();
+        };
+
+        pwdSeJwt.Password = workingJwt;
+        txtSeJwtPlain.Text = workingJwt;
+        bindToUi(working);
+
+        // Slider & preview events
+        sldBc.ValueChanged += delegate { lblBc.Text = ((int)sldBc.Value) + " %"; };
+        sldMod.ValueChanged += delegate { lblMod.Text = ((int)sldMod.Value) + " %"; };
+        sldVip.ValueChanged += delegate { lblVip.Text = ((int)sldVip.Value) + " %"; };
+        sldUser.ValueChanged += delegate { lblUser.Text = ((int)sldUser.Value) + " %"; };
+        txtMaxBet.TextChanged += delegate { updateCalcPreview(); };
+        txtMult.TextChanged += delegate { updateCalcPreview(); };
+
+        // Tab 2 radio card events
+        rbPtsSb.Checked += delegate { updateProviderState(); };
+        rbPtsSe.Checked += delegate { updateProviderState(); };
+        btnToggleJwt.Click += delegate
+        {
+            if (!jwtVisible)
+            {
+                txtSeJwtPlain.Text = pwdSeJwt.Password;
+                pwdSeJwt.Visibility = Visibility.Collapsed;
+                txtSeJwtPlain.Visibility = Visibility.Visible;
+                jwtVisible = true;
+            }
+            else
+            {
+                pwdSeJwt.Password = txtSeJwtPlain.Text;
+                txtSeJwtPlain.Visibility = Visibility.Collapsed;
+                pwdSeJwt.Visibility = Visibility.Visible;
+                jwtVisible = false;
+            }
+        };
+        btnTestPts.Click += delegate
+        {
+            if (rbPtsSe.IsChecked == true)
+            {
+                if (string.IsNullOrWhiteSpace(txtSeChan.Text) || string.IsNullOrWhiteSpace(getCurrentJwt()))
+                {
+                    MessageBox.Show(win, "Bitte zuerst StreamElements Channel ID und JWT-Token eingeben.", "Verbindungstest", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                MessageBox.Show(win, "StreamElements Channel ID und JWT sind hinterlegt. Nach dem Speichern per !raub status im Chat prüfen.", "Verbindungstest", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            else
+            {
+                MessageBox.Show(win, $"Streamer.bot Punktesystem aktiv.\nVariable: '{txtPtsVar.Text.Trim()}'\nStartpunkte: {txtDefPts.Text.Trim()}", "Verbindungstest", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+        };
+
+        // Tab 3 events & placeholder chips
+        string[] placeholders = new string[] { "%user%", "%command%", "%amount%", "%min%", "%max%", "%remainingTime%", "%cooldown%", "%survivors%", "%caught%", "%payout%", "%currentPoints%", "%totalBet%", "%players%", "%latestVersion%", "%filePath%" };
+        foreach (string ph in placeholders)
+        {
+            string token = ph;
+            var chip = new Button
+            {
+                Content = token,
+                Background = brush(46, 34, 72),
+                Foreground = brush(212, 181, 255),
+                BorderBrush = brush(107, 63, 160),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 3, 8, 3),
+                Margin = new Thickness(0, 0, 5, 5),
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 11
+            };
+            chip.Click += delegate
+            {
+                int pos = txtMsgEditor.CaretIndex;
+                txtMsgEditor.Text = (txtMsgEditor.Text ?? "").Insert(pos, token);
+                txtMsgEditor.CaretIndex = pos + token.Length;
+                txtMsgEditor.Focus();
+            };
+            wrapChips.Children.Add(chip);
+        }
+
+        bool suppressMsgEdit = false;
+        Action refreshMsgPreview = delegate
+        {
+            string txt = txtMsgEditor.Text ?? "";
+            string preview = txt
+                .Replace("%user%", "NeoShadow02")
+                .Replace("%command%", "!raub")
+                .Replace("%amount%", "500")
+                .Replace("%min%", txtMinBet.Text)
+                .Replace("%max%", txtMaxBet.Text)
+                .Replace("%remainingTime%", txtJoinTime.Text)
+                .Replace("%cooldown%", txtCooldown.Text)
+                .Replace("%survivors%", "NeoShadow02, ModMax")
+                .Replace("%caught%", "Viewer123")
+                .Replace("%payout%", "1800")
+                .Replace("%currentPoints%", "1250")
+                .Replace("%totalBet%", "1500")
+                .Replace("%players%", "3")
+                .Replace("%latestVersion%", "3.0.0")
+                .Replace("%currentVersion%", ScriptVersion)
+                .Replace("%pointsWord%", string.IsNullOrWhiteSpace(txtWordPoints.Text) ? "Punkte" : txtWordPoints.Text.Trim())
+                .Replace("%filePath%", ".\\Streamerbot\\plugins\\sbot_bankheist\\updates\\3.0.0\\update.sb");
+            txtMsgPreview.Text = "💬 Live-Chat-Vorschau:\nBot: " + preview;
+        };
+
+        listMsgs.SelectionChanged += delegate
+        {
+            if (listMsgs.SelectedItem == null) return;
+            string key = listMsgs.SelectedItem.ToString();
+            lblEditKey.Text = "✏️ EDITOR: " + key;
+            suppressMsgEdit = true;
+            string selectedLang = cmbLang.SelectedItem != null ? cmbLang.SelectedItem.ToString() : "de";
+            if (working.CustomMessages.TryGetValue(key, out string customVal) && !string.IsNullOrEmpty(customVal))
+                txtMsgEditor.Text = customVal;
+            else
+                txtMsgEditor.Text = GetBuiltInMessage(key, selectedLang == "custom" ? "de" : selectedLang);
+            suppressMsgEdit = false;
+            refreshMsgPreview();
+        };
+
+        txtMsgEditor.TextChanged += delegate
+        {
+            if (suppressMsgEdit || listMsgs.SelectedItem == null) return;
+            working.CustomMessages[listMsgs.SelectedItem.ToString()] = txtMsgEditor.Text;
+            refreshMsgPreview();
+        };
+
+        btnLoadTemplate.Click += delegate
+        {
+            string srcLang = cmbLang.SelectedItem != null ? cmbLang.SelectedItem.ToString() : "de";
+            if (srcLang == "custom") srcLang = "de";
+            foreach (string k in MessageKeys)
+                working.CustomMessages[k] = GetBuiltInMessage(k, srcLang);
+            cmbLang.SelectedItem = "custom";
+            int idx = listMsgs.SelectedIndex;
+            listMsgs.SelectedIndex = -1;
+            listMsgs.SelectedIndex = idx >= 0 ? idx : 0;
+            txtStatus.Text = $"Vorlage aus '{srcLang}' in Custom-Texte übernommen.";
+        };
+
+        btnResetTexts.Click += delegate
+        {
+            working.CustomMessages.Clear();
+            int idx = listMsgs.SelectedIndex;
+            listMsgs.SelectedIndex = -1;
+            listMsgs.SelectedIndex = idx >= 0 ? idx : 0;
+            txtStatus.Text = "Custom-Texte geleert (Standard-Sprachtexte aktiv).";
+        };
+        if (listMsgs.Items.Count > 0) listMsgs.SelectedIndex = 0;
+
+        // Tab 4 events
+        Action<string> styleUpdateBanner = delegate(string state)
+        {
+            if (state == "ok")
+            {
+                bdUpdBanner.Background = brush(20, 43, 32);
+                bdUpdBanner.BorderBrush = brush(34, 197, 94);
+                txtUpdBannerVer.Foreground = brush(74, 222, 128);
+                txtUpdBannerRemote.Foreground = brush(134, 239, 172);
+                txtUpdBannerStatus.Foreground = brush(208, 245, 224);
+            }
+            else if (state == "outdated")
+            {
+                bdUpdBanner.Background = brush(46, 22, 27);
+                bdUpdBanner.BorderBrush = brush(239, 68, 68);
+                txtUpdBannerVer.Foreground = brush(248, 113, 113);
+                txtUpdBannerRemote.Foreground = brush(252, 165, 165);
+                txtUpdBannerStatus.Foreground = brush(254, 202, 202);
+            }
+            else
+            {
+                bdUpdBanner.Background = brush(46, 36, 20);
+                bdUpdBanner.BorderBrush = brush(245, 158, 11);
+                txtUpdBannerVer.Foreground = brush(252, 211, 77);
+                txtUpdBannerRemote.Foreground = brush(252, 211, 77);
+                txtUpdBannerStatus.Foreground = brush(253, 230, 138);
+            }
+        };
+
+        int updateCheckSeq = 0;
+        Action<string, bool> runAsyncUpdateCheck = delegate(string selChan, bool showFooterStatus)
+        {
+            string ch = string.Equals(selChan, "dev", StringComparison.OrdinalIgnoreCase) ? "dev" : "stable";
+            int mySeq = ++updateCheckSeq;
+            styleUpdateBanner("unknown");
+            txtUpdBannerVer.Text = "v" + ScriptVersion + " (" + ch.ToUpperInvariant() + ")";
+            txtUpdBannerRemote.Text = "Remote-Version: wird geprüft...";
+            txtUpdBannerStatus.Text = "Automatischer Abgleich mit GitHub läuft...";
+            if (showFooterStatus) txtStatus.Text = "🔍 Prüfe GitHub (" + ch + ")...";
+            btnCheckNow.IsEnabled = false;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                UpdateCheckResult res = null;
+                string errMsg = null;
+                try { res = CheckUpdateStatusCore(ch); }
+                catch (Exception ex) { errMsg = SanitizeLogText(ex.Message); }
+                if (isWindowClosed) return;
+                try
+                {
+                    win.Dispatcher.Invoke(new Action(delegate
+                    {
+                        if (isWindowClosed || mySeq != updateCheckSeq) return;
+                        btnCheckNow.IsEnabled = true;
+                        if (res == null || !res.Success)
+                        {
+                            string errTxt = !string.IsNullOrWhiteSpace(errMsg)
+                                ? errMsg
+                                : (res != null && !string.IsNullOrWhiteSpace(res.Message) ? SanitizeLogText(res.Message) : "keine Antwort von GitHub");
+                            styleUpdateBanner("unknown");
+                            txtUpdBannerRemote.Text = "Remote-Version: unbekannt";
+                            txtUpdBannerStatus.Text = "Status unbekannt (" + errTxt + ")";
+                            if (showFooterStatus) txtStatus.Text = "⚠️ Update-Prüfung fehlgeschlagen: " + errTxt;
+                        }
+                        else
+                        {
+                            string rawRemote = (res.RemoteVersion ?? "").Trim();
+                            string remoteText = string.IsNullOrEmpty(rawRemote)
+                                ? "unbekannt"
+                                : (rawRemote.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? rawRemote : ("v" + rawRemote));
+                            txtUpdBannerRemote.Text = "Remote-Version: " + remoteText;
+                            if (res.UpdateAvailable)
+                            {
+                                styleUpdateBanner("outdated");
+                                txtUpdBannerStatus.Text = "Update erforderlich! Neue Version auf GitHub verfügbar.";
+                                if (showFooterStatus) txtStatus.Text = "🔔 Update verfügbar: " + remoteText;
+                            }
+                            else
+                            {
+                                styleUpdateBanner("ok");
+                                txtUpdBannerStatus.Text = "Aktuell — du nutzt die neueste Version.";
+                                if (showFooterStatus) txtStatus.Text = "✅ Aktuell (" + remoteText + ")";
+                            }
+                        }
+                    }));
+                }
+                catch { }
+            });
+        };
+
+        rbChanStable.Checked += delegate
+        {
+            updateChannelCards();
+            if (!suppressChanCheck) runAsyncUpdateCheck("stable", false);
+        };
+        rbChanDev.Checked += delegate
+        {
+            updateChannelCards();
+            if (!suppressChanCheck) runAsyncUpdateCheck("dev", false);
+        };
+        runAsyncUpdateCheck(working.UpdateChannel, false);
+
+        btnCheckNow.Click += delegate
+        {
+            runAsyncUpdateCheck(rbChanDev.IsChecked == true ? "dev" : "stable", true);
+        };
+
+        btnDlUpdate.Click += delegate
+        {
+            string selChan = rbChanDev.IsChecked == true ? "dev" : "stable";
+            UpdateDownloadResult dl = DownloadUpdatePackageCore(selChan, true, false, true);
+            MessageBox.Show(win, dl.Message, dl.Success ? "Update heruntergeladen" : "Update fehlgeschlagen", MessageBoxButton.OK, dl.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            txtStatus.Text = dl.Message;
+        };
+
+        btnRollback.Click += delegate
+        {
+            MessageBoxResult confirm = MessageBox.Show(
+                win,
+                "Möchtest du den Update-Kanal auf 'Stable' umstellen und das neueste Stable-Release (update.sb) für den Rollback herunterladen?\n\nNach dem Download in Streamer.bot: Import → Strg+V → Overwrite Existing.",
+                "Rollback auf Stable",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+            if (confirm != MessageBoxResult.Yes) return;
+
+            suppressChanCheck = true;
+            rbChanStable.IsChecked = true;
+            updateChannelCards();
+            suppressChanCheck = false;
+            working.UpdateChannel = "stable";
+            SaveSettingsWithBackup(working, true);
+            applyChanBadge("stable");
+
+            UpdateDownloadResult dl = DownloadUpdatePackageCore("stable", true, false, true);
+            MessageBox.Show(win, dl.Message, dl.Success ? "Stable Rollback bereit" : "Rollback fehlgeschlagen", MessageBoxButton.OK, dl.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            txtUpdBannerStatus.Text = dl.Message;
+            txtStatus.Text = dl.Message;
+        };
+
+        btnOpenUpdDir.Click += delegate { OpenDirectoryInExplorer(GetUpdateOutputDirectory()); };
+
+        // Tab 5 events
+        btnOpenPluginDir.Click += delegate { OpenDirectoryInExplorer(GetPluginRootDirectory()); };
+        btnMigrate.Click += delegate
+        {
+            if (!HasLegacySettings())
+            {
+                txtStatus.Text = "Keine alten v2.5.1-Einstellungen vorhanden.";
+                MessageBox.Show(win, "Es wurden keine alten v2.5.1-Einstellungen in Streamer.bot gefunden.\nDeine aktuelle settings.json wurde nicht verändert.", "Migration aus v2.5.1", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            BankheistSettings mig = BuildSettingsFromLegacyState();
+            SaveSettingsWithBackup(mig, true);
+            working = mig.Clone();
+            bindToUi(working);
+            txtStatus.Text = "v2.5.1-Migration abgeschlossen.";
+            MessageBox.Show(win, "Vorhandene v2.5.1-Werte wurden erfolgreich in settings.json übernommen.", "Migration abgeschlossen", MessageBoxButton.OK, MessageBoxImage.Information);
+        };
+        var liveTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        liveTimer.Tick += delegate
+        {
+            try
+            {
+                if (tabPanels[4].Visibility == Visibility.Visible)
+                    refreshLiveStatus();
+            }
+            catch { }
+        };
+        win.Closed += delegate { liveTimer.Stop(); };
+        liveTimer.Start();
+        btnRunSetup.Click += delegate
+        {
+            int jt = TryConvertToInt(txtJoinTime.Text, out int pJt) ? Math.Max(1, pJt) : 120;
+            int cd = TryConvertToInt(txtCooldown.Text, out int pCd) ? Math.Max(0, pCd) : 600;
+            ConfigureTimerInterval(txtJoinTimer.Text.Trim(), jt);
+            if (cd > 0) ConfigureTimerInterval(txtCdTimer.Text.Trim(), cd);
+            txtStatus.Text = "Timer-Intervalle synchronisiert.";
+            MessageBox.Show(win, "Timer-Intervalle wurden in Streamer.bot aktualisiert.", "Setup", MessageBoxButton.OK, MessageBoxImage.Information);
+        };
+        btnResetCd.Click += delegate
+        {
+            ResetCooldownInternal(true);
+            refreshLiveStatus();
+            txtStatus.Text = "Cooldown zurückgesetzt & im Chat gemeldet.";
+        };
+        btnAbortLobby.Click += delegate
+        {
+            string res = AbortLobbyAndRefundInternal();
+            refreshLiveStatus();
+            txtStatus.Text = res;
+            MessageBox.Show(win, res, "Lobby abgebrochen", MessageBoxButton.OK, MessageBoxImage.Information);
+        };
+
+        // Tab 6: Changelog controls & async GitHub loader
+        var btnLogDev = (Button)win.FindName("BtnLogDev");
+        var btnLogStable = (Button)win.FindName("BtnLogStable");
+        var btnLogRefresh = (Button)win.FindName("BtnLogRefresh");
+        var btnLogOpenGitHub = (Button)win.FindName("BtnLogOpenGitHub");
+        var txtChangelogMeta = (TextBlock)win.FindName("TxtChangelogMeta");
+        var pnlChangelogList = (StackPanel)win.FindName("PnlChangelogList");
+
+        string currentLogMode = string.Equals(working.UpdateChannel, "stable", StringComparison.OrdinalIgnoreCase) ? "stable" : "dev";
+        var changelogCache = new Dictionary<string, List<ChangelogEntry>>(StringComparer.OrdinalIgnoreCase);
+        bool changelogLoading = false;
+
+        Action<string> styleLogModeButtons = delegate(string mode)
+        {
+            bool isDevMode = string.Equals(mode, "dev", StringComparison.OrdinalIgnoreCase);
+            btnLogDev.Background = isDevMode ? brush(46, 34, 72) : brush(42, 42, 56);
+            btnLogDev.BorderBrush = isDevMode ? brush(145, 70, 255) : brush(66, 66, 86);
+            btnLogDev.Foreground = isDevMode ? brush(215, 194, 255) : brush(236, 236, 245);
+
+            btnLogStable.Background = !isDevMode ? brush(20, 50, 34) : brush(42, 42, 56);
+            btnLogStable.BorderBrush = !isDevMode ? brush(34, 197, 94) : brush(66, 66, 86);
+            btnLogStable.Foreground = !isDevMode ? brush(74, 222, 128) : brush(236, 236, 245);
+        };
+
+        Action<string, List<ChangelogEntry>, string> renderChangelogEntries = delegate(string mode, List<ChangelogEntry> entries, string err)
+        {
+            pnlChangelogList.Children.Clear();
+            bool isDevMode = string.Equals(mode, "dev", StringComparison.OrdinalIgnoreCase);
+            string sourceLabel = isDevMode
+                ? (GitHubRepoOwner + "/" + GitHubRepoName + " (Branch: dev)")
+                : (GitHubRepoOwner + "/" + GitHubRepoName + " (Releases)");
+
+            if (!string.IsNullOrEmpty(err))
+            {
+                txtChangelogMeta.Text = "Quelle: " + sourceLabel + "  •  Fehler beim Laden";
+                var errCard = new Border
+                {
+                    Background = brush(54, 25, 31),
+                    BorderBrush = brush(142, 42, 54),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(12, 10, 12, 10),
+                    Child = new TextBlock
+                    {
+                        Text = "Changelog konnte nicht von GitHub geladen werden: " + err + "\nNutze „Auf GitHub öffnen“, um den Verlauf direkt im Browser anzusehen.",
+                        Foreground = brush(255, 180, 180),
+                        TextWrapping = TextWrapping.Wrap,
+                        FontSize = 12.5
+                    }
+                };
+                pnlChangelogList.Children.Add(errCard);
+                return;
+            }
+
+            if (entries == null || entries.Count == 0)
+            {
+                txtChangelogMeta.Text = "Quelle: " + sourceLabel + "  •  Keine Einträge gefunden";
+                var emptyTxt = new TextBlock
+                {
+                    Text = "Keine Einträge in diesem Kanal gefunden.",
+                    Foreground = brush(154, 154, 176),
+                    Margin = new Thickness(4, 8, 4, 8)
+                };
+                pnlChangelogList.Children.Add(emptyTxt);
+                return;
+            }
+
+            txtChangelogMeta.Text = "Quelle: " + sourceLabel + "  •  " + entries.Count + " Einträge  •  Stand: " + DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                ChangelogEntry entry = entries[i];
+                string entryUrl = entry.Url;
+
+                SolidColorBrush bBg = brush(42, 42, 56);
+                SolidColorBrush bBd = brush(78, 78, 102);
+                SolidColorBrush bFg = brush(200, 200, 218);
+
+                if (entry.Badge == "FIX")
+                {
+                    bBg = brush(20, 50, 34);
+                    bBd = brush(34, 197, 94);
+                    bFg = brush(74, 222, 128);
+                }
+                else if (entry.Badge == "FEAT")
+                {
+                    bBg = brush(46, 34, 72);
+                    bBd = brush(145, 70, 255);
+                    bFg = brush(196, 155, 255);
+                }
+                else if (entry.Badge == "RELEASE")
+                {
+                    bBg = brush(58, 43, 18);
+                    bBd = brush(180, 116, 9);
+                    bFg = brush(251, 191, 36);
+                }
+                else if (entry.Badge == "IMPROVE")
+                {
+                    bBg = brush(18, 46, 56);
+                    bBd = brush(56, 189, 248);
+                    bFg = brush(125, 211, 252);
+                }
+
+                var headerDock = new DockPanel { LastChildFill = true };
+
+                var openBtn = new Button
+                {
+                    Content = "↗ GitHub",
+                    Background = brush(34, 34, 46),
+                    Foreground = brush(185, 185, 210),
+                    BorderBrush = brush(62, 62, 84),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(8, 2, 8, 2),
+                    FontSize = 11,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                DockPanel.SetDock(openBtn, Dock.Right);
+                openBtn.Click += delegate
+                {
+                    try { Process.Start(new ProcessStartInfo(entryUrl) { UseShellExecute = true }); }
+                    catch { }
+                };
+                headerDock.Children.Add(openBtn);
+
+                var leftMeta = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                var badgeBorder = new Border
+                {
+                    Background = bBg,
+                    BorderBrush = bBd,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(4),
+                    Padding = new Thickness(6, 1, 6, 1),
+                    Margin = new Thickness(0, 0, 8, 0),
+                    Child = new TextBlock
+                    {
+                        Text = entry.Badge,
+                        Foreground = bFg,
+                        FontSize = 10.5,
+                        FontWeight = FontWeights.Bold
+                    }
+                };
+                leftMeta.Children.Add(badgeBorder);
+
+                if (!string.IsNullOrEmpty(entry.RefCode))
+                {
+                    leftMeta.Children.Add(new TextBlock
+                    {
+                        Text = entry.RefCode,
+                        Foreground = brush(169, 112, 255),
+                        FontFamily = new FontFamily("Consolas"),
+                        FontSize = 11.5,
+                        FontWeight = FontWeights.Bold,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(0, 0, 10, 0)
+                    });
+                }
+
+                if (!string.IsNullOrEmpty(entry.DateText))
+                {
+                    leftMeta.Children.Add(new TextBlock
+                    {
+                        Text = entry.DateText,
+                        Foreground = brush(140, 140, 165),
+                        FontSize = 11,
+                        VerticalAlignment = VerticalAlignment.Center
+                    });
+                }
+                headerDock.Children.Add(leftMeta);
+
+                var cardStack = new StackPanel();
+                cardStack.Children.Add(headerDock);
+                cardStack.Children.Add(new TextBlock
+                {
+                    Text = entry.Title,
+                    Foreground = brush(240, 240, 248),
+                    FontSize = 13,
+                    FontWeight = FontWeights.SemiBold,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 6, 0, 0)
+                });
+
+                if (!string.IsNullOrEmpty(entry.Details))
+                {
+                    cardStack.Children.Add(new TextBlock
+                    {
+                        Text = entry.Details,
+                        Foreground = brush(165, 165, 188),
+                        FontSize = 11.8,
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(0, 4, 0, 0)
+                    });
+                }
+
+                var itemCard = new Border
+                {
+                    Background = brush(23, 23, 30),
+                    BorderBrush = brush(52, 52, 68),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(12, 9, 12, 9),
+                    Margin = new Thickness(0, 0, 0, 8),
+                    Child = cardStack
+                };
+                pnlChangelogList.Children.Add(itemCard);
+            }
+        };
+
+        Action<string, bool> loadChangelog = delegate(string mode, bool forceReload)
+        {
+            currentLogMode = string.Equals(mode, "stable", StringComparison.OrdinalIgnoreCase) ? "stable" : "dev";
+            styleLogModeButtons(currentLogMode);
+
+            if (!forceReload && changelogCache.TryGetValue(currentLogMode, out List<ChangelogEntry> cached))
+            {
+                renderChangelogEntries(currentLogMode, cached, "");
+                return;
+            }
+
+            if (changelogLoading)
+                return;
+
+            changelogLoading = true;
+            btnLogRefresh.IsEnabled = false;
+            txtChangelogMeta.Text = "Lade Änderungen von GitHub (" + currentLogMode + ")...";
+            pnlChangelogList.Children.Clear();
+            pnlChangelogList.Children.Add(new TextBlock
+            {
+                Text = "⏳ Lade aktuelle Fixes & Commits aus " + GitHubRepoOwner + "/" + GitHubRepoName + "...",
+                Foreground = brush(154, 154, 176),
+                Margin = new Thickness(4, 10, 4, 10)
+            });
+
+            string reqMode = currentLogMode;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string fetchErr;
+                List<ChangelogEntry> fetched = FetchRepositoryChangelog(reqMode, out fetchErr);
+                if (isWindowClosed) return;
+                try
+                {
+                    win.Dispatcher.Invoke(new Action(delegate
+                    {
+                        changelogLoading = false;
+                        btnLogRefresh.IsEnabled = true;
+                        if (string.IsNullOrEmpty(fetchErr))
+                            changelogCache[reqMode] = fetched;
+                        if (string.Equals(currentLogMode, reqMode, StringComparison.OrdinalIgnoreCase))
+                            renderChangelogEntries(reqMode, fetched, fetchErr);
+                    }));
+                }
+                catch { }
+            });
+        };
+
+        styleLogModeButtons(currentLogMode);
+        onChangelogTabSelected = delegate { loadChangelog(currentLogMode, false); };
+        btnLogDev.Click += delegate { loadChangelog("dev", false); };
+        btnLogStable.Click += delegate { loadChangelog("stable", false); };
+        btnLogRefresh.Click += delegate { loadChangelog(currentLogMode, true); };
+        btnLogOpenGitHub.Click += delegate
+        {
+            string url = string.Equals(currentLogMode, "dev", StringComparison.OrdinalIgnoreCase) ? GitHubDevCommitsWebUrl : GitHubReleasesWebUrl;
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+            catch { }
+        };
+
+        // Footer events
+        btnCancel.Click += delegate { win.Close(); };
+
+        btnDefaults.Click += delegate
+        {
+            if (MessageBox.Show(win, "Alle Einstellungen auf Standardwerte zurücksetzen? (Wird erst mit 'Speichern' übernommen)", "Standardwerte", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+                return;
+            working = BankheistSettings.CreateDefaults();
+            bindToUi(working);
+            txtStatus.Text = "Standardwerte geladen — zum Übernehmen auf 'Speichern' klicken.";
+        };
+
+        btnSave.Click += delegate
+        {
+            if (!TryConvertToLong(txtMinBet.Text, out long minB) || minB < 1) minB = 50;
+            if (!TryConvertToLong(txtMaxBet.Text, out long maxB) || maxB < minB) maxB = Math.Max(minB, 2000);
+            if (!TryConvertToInt(txtMinPart.Text, out int minP) || minP < 1) minP = 1;
+            if (!TryConvertToDouble(txtMult.Text, out double mult) || mult <= 0) mult = 1.8;
+            if (!TryConvertToInt(txtJoinTime.Text, out int joinT) || joinT < 1) joinT = 120;
+            if (!TryConvertToInt(txtCooldown.Text, out int cd) || cd < 0) cd = 600;
+            if (!TryConvertToInt(txtApiTimeout.Text, out int apiT) || apiT < 1000) apiT = 7000;
+            if (!TryConvertToLong(txtDefPts.Text, out long defPts) || defPts < 0) defPts = 1000;
+
+            working.MinBet = minB;
+            working.MaxBet = maxB;
+            working.MinParticipants = minP;
+            working.WinMultiplier = mult;
+            working.JoinTime = joinT;
+            working.Cooldown = cd;
+            working.ChanceBroadcaster = (int)sldBc.Value;
+            working.ChanceMod = (int)sldMod.Value;
+            working.ChanceVip = (int)sldVip.Value;
+            working.ChanceUser = (int)sldUser.Value;
+
+            working.PointsSystem = rbPtsSe.IsChecked == true ? "streamelements" : "streamerbot";
+            working.WordPoints = (txtWordPoints.Text ?? "").Trim();
+            working.PointsApiTimeoutMs = apiT;
+            working.PointsVariable = string.IsNullOrWhiteSpace(txtPtsVar.Text) ? "points" : txtPtsVar.Text.Trim();
+            working.DefaultPoints = defPts;
+            working.StreamElementsChannelId = (txtSeChan.Text ?? "").Trim();
+
+            working.Language = cmbLang.SelectedItem != null ? cmbLang.SelectedItem.ToString() : "de";
+            working.UpdateChannel = rbChanDev.IsChecked == true ? "dev" : "stable";
+            working.CheckForUpdates = chkAutoUpd.IsChecked == true;
+            working.UpdateNotifyChat = chkNotifyChat.IsChecked == true;
+
+            working.JoinTimerId = (txtJoinTimer.Text ?? "").Trim();
+            working.CooldownTimerId = (txtCdTimer.Text ?? "").Trim();
+            working.DebugApiErrors = chkDebug.IsChecked == true;
+
+            // Save JWT strictly in separate local file (never in settings.json)
+            SaveStreamElementsJwt(getCurrentJwt());
+
+            if (SaveSettingsWithBackup(working, true))
+            {
+                ConfigureTimerInterval(working.JoinTimerId, working.JoinTime);
+                if (working.Cooldown > 0) ConfigureTimerInterval(working.CooldownTimerId, working.Cooldown);
+
+                applyChanBadge(working.UpdateChannel);
+                win.Title = $"Bankheist Settings — v{ScriptVersion} ({working.UpdateChannel.ToUpperInvariant()})";
+                txtUpdBannerVer.Text = $"v{ScriptVersion} ({working.UpdateChannel.ToUpperInvariant()})";
+                txtStatus.Text = "Gespeichert (+ Backup erstellt)  •  " + DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+            }
+            else
+            {
+                MessageBox.Show(win, "Fehler beim Speichern von settings.json. Details im Streamer.bot-Log.", "Speicherfehler", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        };
+
+        return win;
     }
 }

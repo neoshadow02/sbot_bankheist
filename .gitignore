@@ -48,6 +48,12 @@
 .tmp_versions/
 modules.order
 Module.symvers
+
+# Streamer.bot local plugin data & secrets
+plugins/
+github_token.txt
+*_jwt.txt
+settings.json
 Mkfile.old
 dkms.conf
 
