@@ -24,8 +24,8 @@ public class CPHInline
     // =========================================================================
     // CONSTANTS & MODELS
     // =========================================================================
-    private const string ScriptVersion = "3.0.0-dev";
-    private const string DefaultUpdateChannel = "dev";
+    private const string ScriptVersion = "3.0.0";
+    private const string DefaultUpdateChannel = "stable";
     private const string GitHubRepoOwner = "neoshadow02";
     private const string GitHubRepoName = "sbot_bankheist";
     private const string GitHubRepoUrl = "https://github.com/" + GitHubRepoOwner + "/" + GitHubRepoName;
