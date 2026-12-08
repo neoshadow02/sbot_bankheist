@@ -8,7 +8,7 @@
 
 > ⚠️ **Entwicklungs-Branch (`dev`):** Dies ist der Entwicklungs-Branch für **v3.0** mit der neuen nativen Dark-Mode WPF Settings-GUI (6 Tabs) und dem Dual-Channel-Updater (`Stable` / `Dev` inkl. Rollback). Die stabile Produktiv-Version (`v2.5.1`) bleibt unverändert auf [`main`](https://github.com/neoshadow02/sbot_bankheist/tree/main).
 
-Ein mehrsprachiges **Bankraub-Minigame** für **Streamer.bot v1.0.7+** (`C# Inline Code`) mit nativer **WPF Dark-Mode Settings-GUI**, Unterstützung für **Streamer.bot-interne Punkte** und **StreamElements Loyalty Points**, rollenbasierten Überlebenschancen, automatischer Timer-Steuerung und frei anpassbaren Chat-Texten.
+Ein mehrsprachiges **Bankraub-Minigame** für **Streamer.bot v1.0.7+** (`C# Inline Code`) mit nativer **WPF Dark-Mode Settings-GUI**, Unterstützung für **Streamer.bot-interne Punkte [`[Currency Core] Points System`](https://extensions.streamer.bot/t/points-system-core/49)** und **StreamElements Loyalty Points**, rollenbasierten Überlebenschancen, automatischer Timer-Steuerung und frei anpassbaren Chat-Texten.
 
 ---
 
@@ -16,7 +16,7 @@ Ein mehrsprachiges **Bankraub-Minigame** für **Streamer.bot v1.0.7+** (`C# Inli
 
 - **🖥️ Native Dark-Mode WPF Settings-GUI (6 Tabs):** Alle Einstellungen, Rollen-Chancen, Punktesysteme und Texte bequem über ein natives Windows-Fenster konfigurieren (Rechtsklick → *Test Trigger* auf `[Bankheist] - Settings GUI - Open GUI`):
   1. **1. Gameplay & Rollen** *(mit Sub-Navigation: **⚙️ Allgemein** für Einsätze, Zeiten, Rollen-Slider & Live-Rechenbeispiel + **🔧 Erweitert (Variablen)** für den Live-Global-Variablen-Editor)*
-  2. **2. Punktesystem** *(Streamer.bot lokale User-Variable vs. StreamElements Loyalty API, Währungsname, separater maskierter JWT-Token & Verbindungstest)*
+  2. **2. Punktesystem** *(Streamer.bot lokale User-Variable [`[Currency Core] Points System`](https://extensions.streamer.bot/t/points-system-core/49) vs. StreamElements Loyalty API, Währungsname, separater maskierter JWT-Token & Verbindungstest)*
   3. **3. Sprache & Texte** *(8 Sprachen + `custom`, Vorlagen-Übernahme, 30 Nachrichten-Keys, 15 klickbare Platzhalter-Chips & Live-Chat-Vorschau)*
   4. **4. Update & Kanal** *(2-Spalten-Layout: `Stable` / `Dev`-Kanal, 3-Farben-Ampel-Statusbanner mit automatischem GitHub-Abgleich, 1-Klick-Download & **Rollback auf letztes Stable-Release**)*
   5. **5. System & Status** *(Live-Status-Anzeige, Timer-GUIDs, Setup-Sync, Cooldown-Reset, Notfall-Lobby-Abbruch mit Erstattung, Debug-Logging, Ordner-Schnellzugriffe & Legacy-Migration)*
@@ -49,6 +49,7 @@ Ein mehrsprachiges **Bankraub-Minigame** für **Streamer.bot v1.0.7+** (`C# Inli
 
 ### Voraussetzungen
 - **Streamer.bot v1.0.7+** für den 1-Klick-Import über [`import.sb`](import.sb)
+- Punktesystem für den Streamer.bot [`[Currency Core] Points System`](https://extensions.streamer.bot/t/points-system-core/49)
 - Verbundenes **Twitch-Konto** in Streamer.bot
 - Optional (nur bei Nutzung von StreamElements-Punkten): Deine **StreamElements Channel ID** sowie dein **JWT-Token** *(StreamElements Dashboard → Account → Channels → „Show secrets“)*
 
