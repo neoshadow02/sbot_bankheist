@@ -5,7 +5,9 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -25,7 +27,9 @@ public class CPHInline
     // CONSTANTS & MODELS
     // =========================================================================
     private const string ScriptVersion = "3.0.0-dev";
-    private const string DefaultUpdateChannel = "dev";
+    private const string BuiltDevSha = ""; // Set during dev build/export (7-40 hex chars); empty on stable releases
+    private const string DefaultUpdateChannel = "stable";
+    private const bool RequireSha256Verification = true; // Strict supply-chain integrity check against SHA256SUMS
     private const string GitHubRepoOwner = "neoshadow02";
     private const string GitHubRepoName = "sbot_bankheist";
     private const string GitHubRepoUrl = "https://github.com/" + GitHubRepoOwner + "/" + GitHubRepoName;
@@ -51,6 +55,7 @@ public class CPHInline
     private const string GitHubTokenFileName = "github_token.txt";
     private const string StreamElementsJwtFileName = "streamelements_jwt.txt";
     private const string GitHubTokenEnvVar = "SBOT_BANKHEIST_GITHUB_TOKEN";
+    private const string Sha256SumsFileName = "SHA256SUMS";
 
     private const int MaxSettingsBackups = 10;
     private const int UpdateCheckIntervalHours = 24;
@@ -59,6 +64,7 @@ public class CPHInline
     private const int UpdateDownloadTimeoutMs = 10000;
     private const int MaxChatMessageLength = 490;
     private const int MaxReleaseJsonBytes = 512 * 1024;             // 512 KB
+    private const int MaxSha256SumsBytes = 64 * 1024;               // 64 KB
     private const int MaxImportDownloadBytes = 2 * 1024 * 1024;     // 2 MB
     private const int MaxImportDecompressedBytes = 4 * 1024 * 1024; // 4 MB (zip-bomb protection)
 
@@ -82,6 +88,7 @@ public class CPHInline
     private const string VarLastManualUpdateIso = "heist_last_manual_update_iso";
     private const string VarUpdateChannel = "heist_update_channel";
     private const string VarInstalledDevSha = "heist_installed_dev_sha";
+    private const string VarLastDownloadedDevSha = "heist_last_downloaded_dev_sha";
     private const string VarLatestDevSha = "heist_latest_dev_sha";
 
     private const string RoleBroadcaster = "broadcaster";
@@ -848,22 +855,51 @@ public class CPHInline
     // =========================================================================
     // COMMAND HANDLERS & UPDATE SYSTEM
     // =========================================================================
+    private bool IsTwitchCommandSource()
+    {
+        string source = GetArgString("commandSource").ToLowerInvariant();
+        return source == "twitch" || source == "twitchwhisper" || source == "whisper";
+    }
+
+    private bool HasVerifiedChatCommandContext()
+    {
+        string source = GetArgString("commandSource");
+        string userId = GetArgString("userId");
+        return !string.IsNullOrEmpty(source) && !string.IsNullOrEmpty(userId);
+    }
+
+    private bool IsDirectManualEditorTest()
+    {
+        string userId = GetArgString("userId");
+        string userName = GetArgString("user");
+        if (string.IsNullOrEmpty(userName))
+            userName = GetArgString("userName");
+        if (!string.IsNullOrEmpty(userId) || !string.IsNullOrEmpty(userName))
+            return false;
+
+        // Reject non-manual sources (Timer, WebSocket/HTTP DoAction, Stream Deck, Chat, etc.)
+        if (!string.IsNullOrEmpty(GetArgString("commandSource")))
+            return false;
+        if (!string.IsNullOrEmpty(GetArgString("eventSource")))
+            return false;
+
+        string triggerName = GetArgString("triggerName");
+        string triggerCategory = GetArgString("triggerCategory");
+        if (!string.IsNullOrEmpty(triggerName))
+            return string.Equals(triggerName, "Test", StringComparison.OrdinalIgnoreCase);
+        if (!string.IsNullOrEmpty(triggerCategory))
+            return string.Equals(triggerCategory, "Core", StringComparison.OrdinalIgnoreCase);
+
+        // Fallback for unit-test harnesses where trigger metadata is absent and no remote args exist
+        return string.IsNullOrEmpty(GetArgString("rawInput")) && string.IsNullOrEmpty(GetArgString("command"));
+    }
+
     private bool IsCurrentUserBroadcaster()
     {
         // Shared Chat safety (Streamer.bot v1.0+): never treat a guest channel's broadcaster as our broadcaster
         if (IsArgTrue("isFromSharedChatGuest"))
             return false;
 
-        // 1. Explicit boolean flags (YouTube isOwner, custom/test triggers)
-        if (IsArgTrue("isBroadcaster") || IsArgTrue("isOwner") || IsArgTrue("isChannelOwner"))
-            return true;
-
-        // 2. Streamer.bot Twitch/Kick role argument (4 = Broadcaster, 3 = Moderator, 2 = VIP, 1 = Viewer)
-        string role = GetArgString("role");
-        if (role == "4" || string.Equals(role, "broadcaster", StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        // 3. Streamer.bot Command Triggered broadcaster variables (%broadcastUserId%, %broadcastUserName%, %broadcastUser%)
         string userId = GetArgString("userId");
         string userLogin = GetArgString("userName");
         string userDisplay = GetArgString("user");
@@ -873,25 +909,43 @@ public class CPHInline
         string bcLogin = GetArgString("broadcastUserName");
         string bcDisplay = GetArgString("broadcastUser");
 
+        // 1. Primary: Strict ID comparison (platform-independent, unspoofable by display name)
         if (!string.IsNullOrEmpty(userId) && !string.IsNullOrEmpty(bcId))
             return string.Equals(userId, bcId, StringComparison.OrdinalIgnoreCase);
 
-        if (!string.IsNullOrEmpty(effectiveLogin) && !string.IsNullOrEmpty(bcLogin))
-            return string.Equals(effectiveLogin, bcLogin, StringComparison.OrdinalIgnoreCase);
+        // 2. Twitch API broadcaster check (ID-first, login fallback only on Twitch)
+        if (IsTwitchCommandSource() && IsConnectedTwitchBroadcaster(userId, effectiveLogin, userDisplay))
+            return true;
 
-        if (!string.IsNullOrEmpty(userDisplay) && !string.IsNullOrEmpty(bcDisplay))
-            return string.Equals(userDisplay, bcDisplay, StringComparison.OrdinalIgnoreCase);
+        // 3. Name-based fallback ONLY for Twitch (YouTube display names are NOT unique!)
+        if (IsTwitchCommandSource())
+        {
+            if (!string.IsNullOrEmpty(effectiveLogin) && !string.IsNullOrEmpty(bcLogin))
+                return string.Equals(effectiveLogin, bcLogin, StringComparison.OrdinalIgnoreCase);
 
-        // 4. Fallback: query connected Twitch broadcaster directly via CPH.TwitchGetBroadcaster()
-        return IsConnectedTwitchBroadcaster(userId, effectiveLogin, userDisplay);
+            if (!string.IsNullOrEmpty(userDisplay) && !string.IsNullOrEmpty(bcDisplay))
+                return string.Equals(userDisplay, bcDisplay, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 4. Role/flag fallback ONLY when a verified chat command context is present
+        if (HasVerifiedChatCommandContext())
+        {
+            string role = GetArgString("role");
+            if (role == "4" || string.Equals(role, "broadcaster", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (IsArgTrue("isBroadcaster") || IsArgTrue("isOwner") || IsArgTrue("isChannelOwner") || IsArgTrue("isTwitchBroadcaster"))
+                return true;
+        }
+
+        return false;
     }
 
     protected virtual bool IsConnectedTwitchBroadcaster(string userId, string userLogin, string userDisplay)
     {
         try
         {
-            string source = GetArgString("commandSource").ToLowerInvariant();
-            if (!string.IsNullOrEmpty(source) && source != "twitch")
+            if (!IsTwitchCommandSource())
                 return false;
 
             var bc = CPH.TwitchGetBroadcaster();
@@ -917,7 +971,7 @@ public class CPHInline
 
     private bool IsCurrentUserMod()
     {
-        if (IsArgTrue("isFromSharedChatGuest"))
+        if (IsArgTrue("isFromSharedChatGuest") || !HasVerifiedChatCommandContext())
             return false;
 
         if (IsArgTrue("isMod") || IsArgTrue("isModerator"))
@@ -943,10 +997,10 @@ public class CPHInline
 
     private bool HasAdminPermission(out string userName)
     {
-        string userId = GetArgString("userId");
         userName = GetArgString("user");
-        bool isDirectEditorTest = string.IsNullOrEmpty(userId) && string.IsNullOrEmpty(userName);
-        return IsCurrentUserBroadcaster() || IsCurrentUserMod() || isDirectEditorTest;
+        if (string.IsNullOrEmpty(userName))
+            userName = GetArgString("userName");
+        return IsCurrentUserBroadcaster() || IsCurrentUserMod() || IsDirectManualEditorTest();
     }
 
     private void HandleSetupCommand(string usedCommand, string lang)
@@ -966,10 +1020,10 @@ public class CPHInline
 
     private bool HasBroadcasterPermission(out string userName)
     {
-        string userId = GetArgString("userId");
         userName = GetArgString("user");
-        bool isDirectEditorTest = string.IsNullOrEmpty(userId) && string.IsNullOrEmpty(userName);
-        return IsCurrentUserBroadcaster() || isDirectEditorTest;
+        if (string.IsNullOrEmpty(userName))
+            userName = GetArgString("userName");
+        return IsCurrentUserBroadcaster() || IsDirectManualEditorTest();
     }
 
     private void HandleUpdateCommand(string usedCommand, string lang)
@@ -1096,9 +1150,14 @@ public class CPHInline
                 if (htmlUrl == GitHubReleasesFallbackUrl)
                     htmlUrl = GitHubDevBranchUrl;
 
-                string installedSha = GetGlobalStringRaw(VarInstalledDevSha).Trim().ToLowerInvariant();
+                string installedSha = !string.IsNullOrEmpty(BuiltDevSha)
+                    ? BuiltDevSha.Trim().ToLowerInvariant()
+                    : GetGlobalStringRaw(VarInstalledDevSha).Trim().ToLowerInvariant();
+                if (!string.IsNullOrEmpty(BuiltDevSha))
+                    CPH.SetGlobalVar(VarInstalledDevSha, BuiltDevSha.Trim().ToLowerInvariant(), true);
+
                 bool isCurrentlyDev = ScriptVersion.IndexOf("-dev", StringComparison.OrdinalIgnoreCase) >= 0;
-                bool updateAvailable = !isCurrentlyDev || string.IsNullOrEmpty(installedSha) || !string.Equals(installedSha, shortSha, StringComparison.OrdinalIgnoreCase);
+                bool updateAvailable = !isCurrentlyDev || string.IsNullOrEmpty(installedSha) || !installedSha.StartsWith(shortSha, StringComparison.OrdinalIgnoreCase);
 
                 CPH.SetGlobalVar(VarLatestDevSha, shortSha, true);
                 CPH.SetGlobalVar(VarLatestVersion, "dev-" + shortSha, true);
@@ -1106,7 +1165,7 @@ public class CPHInline
 
                 result.Success = true;
                 result.RemoteVersion = ScriptVersion + " (" + shortSha + ")";
-                result.TagOrRef = "dev";
+                result.TagOrRef = fullSha; // Pin to exact commit SHA instead of mutable 'dev' branch
                 result.FolderName = "dev-" + shortSha;
                 result.RemoteSha = shortSha;
                 result.UpdateAvailable = updateAvailable;
@@ -1226,6 +1285,19 @@ public class CPHInline
             return dlResult;
         }
 
+        string fileName = targetFileKind == "update" ? "update.sb" : "import.sb";
+        if (RequireSha256Verification)
+        {
+            string sumsUrl = string.Format(CultureInfo.InvariantCulture, GitHubRawFileUrlTemplate, Uri.EscapeDataString(check.TagOrRef), Sha256SumsFileName);
+            string sumsContent = HttpGetBounded(sumsUrl, "raw.githubusercontent.com", "text/plain", UpdateCheckTimeoutMs, MaxSha256SumsBytes);
+            if (!VerifyPayloadSha256(importContent, fileName, sumsContent, out string shaError))
+            {
+                CPH.LogError($"[Bankheist] SHA-256 verification failed for {fileName} ({SanitizeLogText(check.TagOrRef)}): {SanitizeLogText(shaError)}");
+                dlResult.Message = "SHA-256-Prüfung fehlgeschlagen: " + shaError;
+                return dlResult;
+            }
+        }
+
         EnsurePluginDirectoryAndReadmeLink();
 
         string updatesBaseDir = Path.GetFullPath(GetUpdateOutputDirectory());
@@ -1241,7 +1313,6 @@ public class CPHInline
         }
 
         Directory.CreateDirectory(versionDir);
-        string fileName = targetFileKind == "update" ? "update.sb" : "import.sb";
         string filePath = Path.GetFullPath(Path.Combine(versionDir, fileName));
 
         string expectedPrefix = versionDir.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
@@ -1256,8 +1327,9 @@ public class CPHInline
 
         File.WriteAllText(filePath, importContent, Encoding.ASCII);
 
+        // NOTE: Do NOT set VarInstalledDevSha on download — only track last downloaded SHA until actually imported!
         if (check.Channel == "dev" && !string.IsNullOrEmpty(check.RemoteSha))
-            CPH.SetGlobalVar(VarInstalledDevSha, check.RemoteSha, true);
+            CPH.SetGlobalVar(VarLastDownloadedDevSha, check.RemoteSha, true);
 
         bool copiedToClipboard = TryCopyToClipboard(importContent);
         CPH.LogInfo($"[Bankheist] Downloaded {check.RemoteVersion} ({check.Channel}) {targetFileKind}.sb to '{SanitizeLogText(filePath)}' (clipboard: {copiedToClipboard}).");
@@ -1272,6 +1344,61 @@ public class CPHInline
         return dlResult;
     }
 
+    private bool VerifyPayloadSha256(string payloadText, string expectedFileName, string sha256SumsContent, out string error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(sha256SumsContent))
+        {
+            error = "SHA256SUMS fehlt oder konnte nicht geladen werden.";
+            return false;
+        }
+
+        string expectedHash = null;
+        string[] lines = sha256SumsContent.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim();
+            if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal))
+                continue;
+
+            int sep = line.IndexOfAny(new char[] { ' ', '\t' });
+            if (sep <= 0)
+                continue;
+
+            string hashPart = line.Substring(0, sep).Trim().ToLowerInvariant();
+            string namePart = line.Substring(sep).Trim().TrimStart('*');
+            if (string.Equals(Path.GetFileName(namePart), expectedFileName, StringComparison.OrdinalIgnoreCase) &&
+                hashPart.Length == 64)
+            {
+                expectedHash = hashPart;
+                break;
+            }
+        }
+
+        if (string.IsNullOrEmpty(expectedHash))
+        {
+            error = "Kein SHA-256-Eintrag für '" + expectedFileName + "' in SHA256SUMS gefunden.";
+            return false;
+        }
+
+        using (var sha = SHA256.Create())
+        {
+            byte[] bytes = new UTF8Encoding(false).GetBytes(payloadText ?? "");
+            byte[] hash = sha.ComputeHash(bytes);
+            var sb = new StringBuilder(64);
+            for (int i = 0; i < hash.Length; i++)
+                sb.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+            string actualHash = sb.ToString();
+
+            if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+            {
+                error = "Hash-Abweichung für '" + expectedFileName + "' (erwartet: " + expectedHash.Substring(0, 12) + "..., erhalten: " + actualHash.Substring(0, 12) + "...).";
+                return false;
+            }
+        }
+        return true;
+    }
+
     private void HandleGetUpdateCommand(string usedCommand, string lang, bool forceDownload, bool fullImport = false, string channelOverride = "")
     {
         if (!HasBroadcasterPermission(out string userName))
@@ -1283,6 +1410,13 @@ public class CPHInline
                     .Replace("%command%", usedCommand));
             return;
         }
+
+        if (IsManualUpdateRateLimited())
+        {
+            CPH.LogInfo("[Bankheist] Manual update download throttled (cooldown active).");
+            return;
+        }
+        CPH.SetGlobalVar(VarLastManualUpdateIso, GetUtcNow().ToString("o", CultureInfo.InvariantCulture), true);
 
         string effectiveChannel = string.IsNullOrWhiteSpace(channelOverride)
             ? GetActiveUpdateChannel()
@@ -1501,35 +1635,30 @@ public class CPHInline
                 return false;
 
             string lnkPath = Path.Combine(pluginRoot, PluginReadmeLinkFileName);
-            string systemDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
-            if (string.IsNullOrEmpty(systemDir))
+            string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            if (string.IsNullOrEmpty(windowsDir))
                 return false;
 
-            string psPath = Path.Combine(Path.Combine(Path.Combine(systemDir, "WindowsPowerShell"), "v1.0"), "powershell.exe");
-            if (!File.Exists(psPath))
+            // Use WScript.Shell via COM reflection (no powershell.exe process spawn / no AV/EDR false positives)
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType == null)
                 return false;
 
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = psPath,
-                Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$w = New-Object -ComObject WScript.Shell; $s = $w.CreateShortcut($env:SBOT_LNK_PATH); $s.TargetPath = Join-Path $env:SystemRoot 'explorer.exe'; $s.Arguments = $env:SBOT_LNK_URL; $s.Description = $env:SBOT_LNK_URL; $s.Save()\"",
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            startInfo.EnvironmentVariables["SBOT_LNK_PATH"] = lnkPath;
-            startInfo.EnvironmentVariables["SBOT_LNK_URL"] = repoUrl;
+            object shell = Activator.CreateInstance(shellType);
+            if (shell == null)
+                return false;
 
-            using (var process = Process.Start(startInfo))
-            {
-                if (process == null)
-                    return false;
-                if (!process.WaitForExit(3000))
-                {
-                    try { process.Kill(); } catch { }
-                    return false;
-                }
-                return process.ExitCode == 0 && File.Exists(lnkPath);
-            }
+            object shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+            if (shortcut == null)
+                return false;
+
+            Type scType = shortcut.GetType();
+            scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { Path.Combine(windowsDir, "explorer.exe") });
+            scType.InvokeMember("Arguments", BindingFlags.SetProperty, null, shortcut, new object[] { repoUrl });
+            scType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { repoUrl });
+            scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
+
+            return File.Exists(lnkPath);
         }
         catch
         {
@@ -1539,7 +1668,7 @@ public class CPHInline
 
     protected virtual string GetOptionalGitHubToken()
     {
-        // Export-safe private repo support: read optional Fine-Grained PAT ONLY from local file or env var,
+        // Export-safe private repo support: read optional Fine-Grained PAT ONLY from local file (DPAPI or plaintext) or env var,
         // never from Streamer.bot arguments or global variables.
         try
         {
@@ -1551,6 +1680,12 @@ public class CPHInline
                 {
                     string fileToken = File.ReadAllText(tokenPath, Encoding.UTF8);
                     string cleaned = StripControlChars(fileToken).Trim();
+                    if (cleaned.StartsWith(DpapiSecretPrefix, StringComparison.Ordinal))
+                    {
+                        cleaned = TryUnprotectSecretDpapi(cleaned, out string decrypted)
+                            ? StripControlChars(decrypted).Trim()
+                            : "";
+                    }
                     if (!string.IsNullOrEmpty(cleaned))
                         return cleaned;
                 }
@@ -1629,9 +1764,9 @@ public class CPHInline
     {
         try
         {
-            if (!Uri.TryCreate(url, UriKind.Absolute, out Uri parsedUri) ||
-                !string.Equals(parsedUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(parsedUri.Host, expectedHost, StringComparison.OrdinalIgnoreCase))
+            if (!Uri.TryCreate(url, UriKind.Absolute, out Uri currentUri) ||
+                !string.Equals(currentUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(currentUri.Host, expectedHost, StringComparison.OrdinalIgnoreCase))
             {
                 CPH.LogError($"[Bankheist] Blocked unexpected URL/host: '{SanitizeLogText(url)}'");
                 return null;
@@ -1646,40 +1781,65 @@ public class CPHInline
                 // Ignore if OS/runtime restricts manual TLS configuration
             }
 
-            var request = (HttpWebRequest)WebRequest.Create(parsedUri);
-            request.Method = "GET";
-            if (!string.IsNullOrEmpty(acceptHeader))
-                request.Accept = acceptHeader;
-            request.UserAgent = "Streamer.bot-" + GitHubRepoName + "/" + ScriptVersion;
-            request.Timeout = timeoutMs;
-            request.ReadWriteTimeout = timeoutMs;
-
-            // Attach optional private-repo Bearer token ONLY for whitelisted GitHub hosts
-            if (string.Equals(parsedUri.Host, "api.github.com", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(parsedUri.Host, "raw.githubusercontent.com", StringComparison.OrdinalIgnoreCase))
+            const int maxRedirects = 3;
+            for (int hop = 0; hop <= maxRedirects; hop++)
             {
-                string token = GetOptionalGitHubToken();
-                if (!string.IsNullOrEmpty(token))
-                    request.Headers["Authorization"] = "Bearer " + token;
-            }
+                var request = (HttpWebRequest)WebRequest.Create(currentUri);
+                request.Method = "GET";
+                request.AllowAutoRedirect = false; // Validate redirect targets BEFORE sending any request/headers
+                if (!string.IsNullOrEmpty(acceptHeader))
+                    request.Accept = acceptHeader;
+                request.UserAgent = "Streamer.bot-" + GitHubRepoName + "/" + ScriptVersion;
+                request.Timeout = timeoutMs;
+                request.ReadWriteTimeout = timeoutMs;
 
-            using (var response = (HttpWebResponse)request.GetResponse())
-            {
-                Uri finalUri = response.ResponseUri;
-                if (finalUri == null ||
-                    !string.Equals(finalUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
-                    (!string.Equals(finalUri.Host, expectedHost, StringComparison.OrdinalIgnoreCase) &&
-                     !finalUri.Host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase)))
+                // Attach optional private-repo Bearer token ONLY on the initial trusted GitHub host (never leak on redirects)
+                if (hop == 0 &&
+                    (string.Equals(currentUri.Host, "api.github.com", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(currentUri.Host, "raw.githubusercontent.com", StringComparison.OrdinalIgnoreCase)))
                 {
-                    CPH.LogError("[Bankheist] Blocked unexpected HTTP redirect target.");
-                    return null;
+                    string token = GetOptionalGitHubToken();
+                    if (!string.IsNullOrEmpty(token))
+                        request.Headers["Authorization"] = "Bearer " + token;
                 }
 
-                using (var responseStream = response.GetResponseStream())
+                using (var response = (HttpWebResponse)request.GetResponse())
                 {
-                    return responseStream == null ? "" : ReadStreamBoundedUtf8(responseStream, maxBytes);
+                    int statusCode = (int)response.StatusCode;
+                    if (statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308)
+                    {
+                        if (hop >= maxRedirects)
+                        {
+                            CPH.LogError("[Bankheist] Blocked HTTP request: too many redirects.");
+                            return null;
+                        }
+
+                        string location = response.Headers["Location"];
+                        if (string.IsNullOrWhiteSpace(location) || !Uri.TryCreate(currentUri, location, out Uri nextUri))
+                        {
+                            CPH.LogError("[Bankheist] Blocked invalid HTTP redirect Location header.");
+                            return null;
+                        }
+
+                        if (!string.Equals(nextUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                            (!string.Equals(nextUri.Host, expectedHost, StringComparison.OrdinalIgnoreCase) &&
+                             !nextUri.Host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            CPH.LogError($"[Bankheist] Blocked unexpected HTTP redirect target: '{SanitizeLogText(nextUri.Host)}'.");
+                            return null;
+                        }
+
+                        currentUri = nextUri;
+                        continue;
+                    }
+
+                    using (var responseStream = response.GetResponseStream())
+                    {
+                        return responseStream == null ? "" : ReadStreamBoundedUtf8(responseStream, maxBytes);
+                    }
                 }
             }
+            return null;
         }
         catch (Exception ex)
         {
@@ -1786,11 +1946,12 @@ public class CPHInline
     private string ValidateReleaseUrl(string rawUrl)
     {
         if (!string.IsNullOrEmpty(rawUrl) &&
-            rawUrl.StartsWith(GitHubReleaseUrlPrefix, StringComparison.OrdinalIgnoreCase) &&
+            rawUrl.IndexOf("..", StringComparison.Ordinal) < 0 &&
             Uri.TryCreate(rawUrl, UriKind.Absolute, out Uri uri) &&
-            string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+            uri.AbsoluteUri.StartsWith(GitHubReleaseUrlPrefix, StringComparison.OrdinalIgnoreCase))
         {
-            return rawUrl;
+            return uri.AbsoluteUri;
         }
         return GitHubReleasesFallbackUrl;
     }
@@ -3911,8 +4072,13 @@ public class CPHInline
             string tmpPath = path + ".tmp";
             File.WriteAllText(tmpPath, json, new UTF8Encoding(false));
             if (File.Exists(path))
-                File.Delete(path);
-            File.Move(tmpPath, path);
+            {
+                File.Replace(tmpPath, path, null);
+            }
+            else
+            {
+                File.Move(tmpPath, path);
+            }
 
             CachedSettings = normalized;
             CachedSettingsPath = path;
@@ -3947,6 +4113,71 @@ public class CPHInline
         catch { }
     }
 
+    // Windows DPAPI (ProtectedData, CurrentUser scope) via Reflection so no extra .sb DLL reference is required.
+    // Remains backwards-compatible with manually created plaintext secret files.
+    private const string DpapiSecretPrefix = "dpapi:";
+
+    private static bool TryProtectSecretDpapi(string plainText, out string protectedText)
+    {
+        protectedText = null;
+        try
+        {
+            Type pdType = Type.GetType("System.Security.Cryptography.ProtectedData, System.Security", false);
+            Type scopeType = Type.GetType("System.Security.Cryptography.DataProtectionScope, System.Security", false);
+            if (pdType == null || scopeType == null)
+                return false;
+
+            object currentUserScope = Enum.Parse(scopeType, "CurrentUser");
+            var method = pdType.GetMethod("Protect", new Type[] { typeof(byte[]), typeof(byte[]), scopeType });
+            if (method == null)
+                return false;
+
+            byte[] plainBytes = new UTF8Encoding(false).GetBytes(plainText);
+            byte[] cipherBytes = (byte[])method.Invoke(null, new object[] { plainBytes, null, currentUserScope });
+            if (cipherBytes == null || cipherBytes.Length == 0)
+                return false;
+
+            protectedText = DpapiSecretPrefix + Convert.ToBase64String(cipherBytes);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryUnprotectSecretDpapi(string storedText, out string plainText)
+    {
+        plainText = null;
+        try
+        {
+            if (string.IsNullOrEmpty(storedText) || !storedText.StartsWith(DpapiSecretPrefix, StringComparison.Ordinal))
+                return false;
+
+            Type pdType = Type.GetType("System.Security.Cryptography.ProtectedData, System.Security", false);
+            Type scopeType = Type.GetType("System.Security.Cryptography.DataProtectionScope, System.Security", false);
+            if (pdType == null || scopeType == null)
+                return false;
+
+            object currentUserScope = Enum.Parse(scopeType, "CurrentUser");
+            var method = pdType.GetMethod("Unprotect", new Type[] { typeof(byte[]), typeof(byte[]), scopeType });
+            if (method == null)
+                return false;
+
+            byte[] cipherBytes = Convert.FromBase64String(storedText.Substring(DpapiSecretPrefix.Length).Trim());
+            byte[] plainBytes = (byte[])method.Invoke(null, new object[] { cipherBytes, null, currentUserScope });
+            if (plainBytes == null)
+                return false;
+
+            plainText = new UTF8Encoding(false).GetString(plainBytes);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private string ReadStreamElementsJwtFileOnly()
     {
         try
@@ -3954,8 +4185,14 @@ public class CPHInline
             string jwtPath = GetStreamElementsJwtFilePath();
             if (!string.IsNullOrEmpty(jwtPath) && File.Exists(jwtPath))
             {
-                string raw = File.ReadAllText(jwtPath, Encoding.UTF8);
-                return StripControlChars(raw).Trim();
+                string raw = StripControlChars(File.ReadAllText(jwtPath, Encoding.UTF8)).Trim();
+                if (raw.StartsWith(DpapiSecretPrefix, StringComparison.Ordinal))
+                {
+                    return TryUnprotectSecretDpapi(raw, out string decrypted)
+                        ? StripControlChars(decrypted).Trim()
+                        : "";
+                }
+                return raw;
             }
         }
         catch { }
@@ -3988,7 +4225,13 @@ public class CPHInline
             }
             else
             {
-                File.WriteAllText(jwtPath, cleaned, new UTF8Encoding(false));
+                string toWrite = TryProtectSecretDpapi(cleaned, out string dpapiText) ? dpapiText : cleaned;
+                string tmpPath = jwtPath + ".tmp";
+                File.WriteAllText(tmpPath, toWrite, new UTF8Encoding(false));
+                if (File.Exists(jwtPath))
+                    File.Replace(tmpPath, jwtPath, null);
+                else
+                    File.Move(tmpPath, jwtPath);
             }
         }
         catch (Exception ex)
