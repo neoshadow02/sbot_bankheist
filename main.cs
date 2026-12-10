@@ -6516,12 +6516,28 @@ public class CPHInline
             runAsyncUpdateCheck(rbChanDev.IsChecked == true ? "dev" : "stable", true);
         };
 
+        Action saveCurrentSettings = null;
+
         btnDlUpdate.Click += delegate
         {
             string selChan = rbChanDev.IsChecked == true ? "dev" : "stable";
             UpdateDownloadResult dl = DownloadUpdatePackageCore(selChan, true, false, true);
-            MessageBox.Show(win, dl.Message, dl.Success ? "Update heruntergeladen" : "Update fehlgeschlagen", MessageBoxButton.OK, dl.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
             txtStatus.Text = dl.Message;
+            if (dl.Success)
+            {
+                if (saveCurrentSettings != null) saveCurrentSettings();
+                MessageBox.Show(
+                    win,
+                    "Update " + dl.TargetVersion + " gespeichert (" + FormatChatSafePath(dl.FilePath, false) + ") & in Zwischenablage kopiert!\n\nIn Streamer.bot: Import → Strg+V → Overwrite Existing → Import.\n\nAlle Einstellungen wurden gespeichert und dieses Fenster wird jetzt automatisch geschlossen, damit der Import in Streamer.bot nicht hängt.",
+                    "Update heruntergeladen",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                win.Close();
+            }
+            else
+            {
+                MessageBox.Show(win, dl.Message, "Update fehlgeschlagen", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         };
 
         btnRollback.Click += delegate
@@ -6543,9 +6559,23 @@ public class CPHInline
             applyChanBadge("stable");
 
             UpdateDownloadResult dl = DownloadUpdatePackageCore("stable", true, false, true);
-            MessageBox.Show(win, dl.Message, dl.Success ? "Stable Rollback bereit" : "Rollback fehlgeschlagen", MessageBoxButton.OK, dl.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
             txtUpdBannerStatus.Text = dl.Message;
             txtStatus.Text = dl.Message;
+            if (dl.Success)
+            {
+                if (saveCurrentSettings != null) saveCurrentSettings();
+                MessageBox.Show(
+                    win,
+                    "Rollback auf " + dl.TargetVersion + " gespeichert (" + FormatChatSafePath(dl.FilePath, false) + ") & in Zwischenablage kopiert!\n\nIn Streamer.bot: Import → Strg+V → Overwrite Existing → Import.\n\nAlle Einstellungen wurden gespeichert und dieses Fenster wird jetzt automatisch geschlossen, damit der Import in Streamer.bot nicht hängt.",
+                    "Stable Rollback bereit",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                win.Close();
+            }
+            else
+            {
+                MessageBox.Show(win, dl.Message, "Rollback fehlgeschlagen", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         };
 
         btnOpenUpdDir.Click += delegate { OpenDirectoryInExplorer(GetUpdateOutputDirectory()); };
@@ -6881,7 +6911,7 @@ public class CPHInline
             txtStatus.Text = "Standardwerte geladen — zum Übernehmen auf 'Speichern' klicken.";
         };
 
-        btnSave.Click += delegate
+        saveCurrentSettings = delegate
         {
             if (!TryConvertToLong(txtMinBet.Text, out long minB) || minB < 1) minB = 50;
             if (!TryConvertToLong(txtMaxBet.Text, out long maxB) || maxB < minB) maxB = Math.Max(minB, 2000);
@@ -6937,6 +6967,7 @@ public class CPHInline
                 MessageBox.Show(win, "Fehler beim Speichern von settings.json. Details im Streamer.bot-Log.", "Speicherfehler", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         };
+        btnSave.Click += delegate { saveCurrentSettings(); };
 
         return win;
     }
