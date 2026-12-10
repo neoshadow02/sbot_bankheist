@@ -208,12 +208,13 @@ Alle lokalen Dateien dieses Plugins liegen einheitlich und flach unter `<Streame
 
 ## ⚙️ Importierte Actions, Gruppen, Timer & Globale Variablen
 
-### Importierte Actions (6 Actions)
+### Importierte Actions (7 Actions)
 
 | Action | Gruppe | C#-Methode | Trigger | Status |
 | :--- | :--- | :--- | :--- | :---: |
-| **`[Bankheist] - Core - Main Engine`** | `[sbot_bankheist] Bankheist - Core` | `Execute()` | Command `!raub` *(+ deaktivierter Test-Trigger `status=setup`)* | Aktiv |
+| **`[Bankheist] - Core - Main Engine`** | `[sbot_bankheist] Bankheist - Core` | `Execute()` *(C#-Code-Host)* | Deaktivierter Test-Trigger `status=setup` | Aktiv |
 | **`[Bankheist] - Settings GUI - Open GUI`** | `[sbot_bankheist] Bankheist - Settings GUI` | `OpenSettingsGui()` | Test Trigger | Aktiv |
+| **`[Bankheist] - Start / Join (!raub)`** | `[sbot_bankheist] Bankheist - Game` | `Execute()` | Command `!raub` | Aktiv |
 | **`[Bankheist] - Execute Heist`** | `[sbot_bankheist] Bankheist - Game` | `ExecuteHeist()` | Timer `[Bankheist] - Timer - Join` | Aktiv |
 | **`[Bankheist] - Reset Cooldown`** | `[sbot_bankheist] Bankheist - Game` | `ResetCooldown()` | Timer `[Bankheist] - Timer - Cooldown` | Aktiv |
 | **`[Bankheist] - Core - Update Check (!heistUpdate)`** | `[sbot_bankheist] Bankheist - Core` | `CheckUpdateManual()` | Command `!heistUpdate` | Aktiv |
