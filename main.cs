@@ -50,6 +50,7 @@ public class CPHInline
     private const string PluginDataFolderName = "data";
     private const string PluginAssetsFolderName = "assets";
     private const string PluginAudioFolderName = "audio";
+    private const string RelativeAudioPrefix = @".\data\assets\audio\";
     private const string DefaultSoundStartFile = "01_sfx_start_lobby.mp3";
     private const string DefaultSoundAbortFile = "02_sfx_abort.mp3";
     private const string DefaultSoundSuccessFile = "03_sfx_successful.mp3";
@@ -247,14 +248,14 @@ public class CPHInline
                 SoundsEnabled = true,
                 SoundSfxVolume = 80,
                 SoundBgmVolume = 40,
-                SoundStart = DefaultSoundStartFile,
-                SoundAbort = DefaultSoundAbortFile,
-                SoundSuccess = DefaultSoundSuccessFile,
-                SoundPartial = DefaultSoundPartialFile,
-                SoundFailed = DefaultSoundFailedFile,
-                SoundBgmWaiting = DefaultSoundBgmWaitingFile,
-                SoundBgmHeist = DefaultSoundBgmHeistFile,
-                SoundBgmGetaway = DefaultSoundBgmGetawayFile,
+                SoundStart = RelativeAudioPrefix + DefaultSoundStartFile,
+                SoundAbort = RelativeAudioPrefix + DefaultSoundAbortFile,
+                SoundSuccess = RelativeAudioPrefix + DefaultSoundSuccessFile,
+                SoundPartial = RelativeAudioPrefix + DefaultSoundPartialFile,
+                SoundFailed = RelativeAudioPrefix + DefaultSoundFailedFile,
+                SoundBgmWaiting = RelativeAudioPrefix + DefaultSoundBgmWaitingFile,
+                SoundBgmHeist = RelativeAudioPrefix + DefaultSoundBgmHeistFile,
+                SoundBgmGetaway = RelativeAudioPrefix + DefaultSoundBgmGetawayFile,
                 JoinTimerId = DefaultJoinTimerGuid,
                 CooldownTimerId = DefaultCooldownTimerGuid,
                 DebugApiErrors = false,
@@ -1741,15 +1742,58 @@ public class CPHInline
         if (Path.IsPathRooted(trimmed))
             return trimmed;
 
-        string inAudioDir = Path.Combine(GetAudioAssetsDirectory(), trimmed);
-        if (File.Exists(inAudioDir))
-            return inAudioDir;
+        string normalizedRel = trimmed.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
+        if (normalizedRel.StartsWith("." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            normalizedRel = normalizedRel.Substring(2);
 
-        string inPluginRoot = Path.Combine(GetPluginRootDirectory(), trimmed);
+        string inPluginRoot = Path.Combine(GetPluginRootDirectory(), normalizedRel);
         if (File.Exists(inPluginRoot))
             return inPluginRoot;
 
-        return inAudioDir;
+        string fileOnly = Path.GetFileName(normalizedRel);
+        if (!string.IsNullOrWhiteSpace(fileOnly))
+        {
+            string inAudioDir = Path.Combine(GetAudioAssetsDirectory(), fileOnly);
+            if (File.Exists(inAudioDir))
+                return inAudioDir;
+            return inAudioDir;
+        }
+
+        return inPluginRoot;
+    }
+
+    private string NormalizeAudioSettingPath(string rawPath, string canonicalFileName)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+            return "";
+
+        string trimmed = rawPath.Trim().Trim('"');
+        try
+        {
+            string audioDir = GetAudioAssetsDirectory();
+            if (Path.IsPathRooted(trimmed))
+            {
+                string srcFull = Path.GetFullPath(trimmed);
+                string audioDirFull = Path.GetFullPath(audioDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                if (srcFull.StartsWith(audioDirFull, StringComparison.OrdinalIgnoreCase))
+                    return RelativeAudioPrefix + Path.GetFileName(srcFull);
+
+                string ext = Path.GetExtension(srcFull);
+                string targetName = !string.IsNullOrWhiteSpace(canonicalFileName)
+                    ? (Path.GetFileNameWithoutExtension(canonicalFileName) + (string.IsNullOrEmpty(ext) ? ".mp3" : ext.ToLowerInvariant()))
+                    : Path.GetFileName(srcFull);
+                if (File.Exists(srcFull))
+                {
+                    Directory.CreateDirectory(audioDir);
+                    File.Copy(srcFull, Path.Combine(audioDir, targetName), true);
+                }
+                return RelativeAudioPrefix + targetName;
+            }
+        }
+        catch { }
+
+        string fileName = Path.GetFileName(trimmed.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar));
+        return string.IsNullOrWhiteSpace(fileName) ? "" : (RelativeAudioPrefix + fileName);
     }
 
     private void EnsurePluginDirectoryAndReadmeLink()
@@ -4507,14 +4551,14 @@ public class CPHInline
 
         s.SoundSfxVolume = ClampPercentage(s.SoundSfxVolume);
         s.SoundBgmVolume = ClampPercentage(s.SoundBgmVolume);
-        s.SoundStart = (s.SoundStart ?? "").Trim();
-        s.SoundAbort = (s.SoundAbort ?? "").Trim();
-        s.SoundSuccess = (s.SoundSuccess ?? "").Trim();
-        s.SoundPartial = (s.SoundPartial ?? "").Trim();
-        s.SoundFailed = (s.SoundFailed ?? "").Trim();
-        s.SoundBgmWaiting = (s.SoundBgmWaiting ?? "").Trim();
-        s.SoundBgmHeist = (s.SoundBgmHeist ?? "").Trim();
-        s.SoundBgmGetaway = (s.SoundBgmGetaway ?? "").Trim();
+        s.SoundStart = NormalizeAudioSettingPath(s.SoundStart, DefaultSoundStartFile);
+        s.SoundAbort = NormalizeAudioSettingPath(s.SoundAbort, DefaultSoundAbortFile);
+        s.SoundSuccess = NormalizeAudioSettingPath(s.SoundSuccess, DefaultSoundSuccessFile);
+        s.SoundPartial = NormalizeAudioSettingPath(s.SoundPartial, DefaultSoundPartialFile);
+        s.SoundFailed = NormalizeAudioSettingPath(s.SoundFailed, DefaultSoundFailedFile);
+        s.SoundBgmWaiting = NormalizeAudioSettingPath(s.SoundBgmWaiting, DefaultSoundBgmWaitingFile);
+        s.SoundBgmHeist = NormalizeAudioSettingPath(s.SoundBgmHeist, DefaultSoundBgmHeistFile);
+        s.SoundBgmGetaway = NormalizeAudioSettingPath(s.SoundBgmGetaway, DefaultSoundBgmGetawayFile);
 
         s.JoinTimerId = string.IsNullOrWhiteSpace(s.JoinTimerId) ? def.JoinTimerId : s.JoinTimerId.Trim();
         s.CooldownTimerId = string.IsNullOrWhiteSpace(s.CooldownTimerId) ? def.CooldownTimerId : s.CooldownTimerId.Trim();
@@ -7135,8 +7179,9 @@ public class CPHInline
                             string audioDirFull = Path.GetFullPath(audioDir).TrimEnd('\\') + "\\";
                             if (srcFull.StartsWith(audioDirFull, StringComparison.OrdinalIgnoreCase))
                             {
-                                targetBox.Text = Path.GetFileName(srcFull);
-                                txtStatus.Text = "🎵 Audiodatei gewählt: data\\assets\\audio\\" + Path.GetFileName(srcFull);
+                                string rel = RelativeAudioPrefix + Path.GetFileName(srcFull);
+                                targetBox.Text = rel;
+                                txtStatus.Text = "🎵 Audiodatei gewählt: " + rel;
                             }
                             else
                             {
@@ -7146,8 +7191,9 @@ public class CPHInline
                                     : Path.GetFileName(srcFull);
                                 string destFull = Path.Combine(audioDir, targetName);
                                 File.Copy(srcFull, destFull, true);
-                                targetBox.Text = targetName;
-                                txtStatus.Text = "🎵 Gespeichert unter data\\assets\\audio\\" + targetName;
+                                string rel = RelativeAudioPrefix + targetName;
+                                targetBox.Text = rel;
+                                txtStatus.Text = "🎵 Kopiert & gespeichert: " + rel;
                             }
                         }
                     }
