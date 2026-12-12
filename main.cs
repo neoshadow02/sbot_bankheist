@@ -1,4 +1,4 @@
-using System;
+Applied: wireSoundSlot with canonical data\assets\audio\ saving Applied: TryBuildAudioUri Applied: GetAudioAssetsDirectory and ResolveAudioFilePath Applied: Default sound filenames Applied: Audio constants using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -48,6 +48,16 @@ public class CPHInline
     private const string PluginsRootFolderName = "plugins";
     private const string PluginUpdatesFolderName = "updates";
     private const string PluginDataFolderName = "data";
+    private const string PluginAssetsFolderName = "assets";
+    private const string PluginAudioFolderName = "audio";
+    private const string DefaultSoundStartFile = "01_sfx_start_lobby.mp3";
+    private const string DefaultSoundAbortFile = "02_sfx_abort.mp3";
+    private const string DefaultSoundSuccessFile = "03_sfx_successful.mp3";
+    private const string DefaultSoundPartialFile = "04_sfx_partially_successful.mp3";
+    private const string DefaultSoundFailedFile = "05_sfx_failed.mp3";
+    private const string DefaultSoundBgmWaitingFile = "06_bgm_waiting_for_start.mp3";
+    private const string DefaultSoundBgmHeistFile = "07_bgm_while_the_heist.mp3";
+    private const string DefaultSoundBgmGetawayFile = "08_bgm_while_getaway.mp3";
     private const string PluginBackupsFolderName = "backups";
     private const string PluginSettingsFileName = "settings.json";
     private const string PluginReadmeLinkFileName = "readme.lnk";
@@ -237,14 +247,14 @@ public class CPHInline
                 SoundsEnabled = true,
                 SoundSfxVolume = 80,
                 SoundBgmVolume = 40,
-                SoundStart = "",
-                SoundAbort = "",
-                SoundSuccess = "",
-                SoundPartial = "",
-                SoundFailed = "",
-                SoundBgmWaiting = "",
-                SoundBgmHeist = "",
-                SoundBgmGetaway = "",
+                SoundStart = DefaultSoundStartFile,
+                SoundAbort = DefaultSoundAbortFile,
+                SoundSuccess = DefaultSoundSuccessFile,
+                SoundPartial = DefaultSoundPartialFile,
+                SoundFailed = DefaultSoundFailedFile,
+                SoundBgmWaiting = DefaultSoundBgmWaitingFile,
+                SoundBgmHeist = DefaultSoundBgmHeistFile,
+                SoundBgmGetaway = DefaultSoundBgmGetawayFile,
                 JoinTimerId = DefaultJoinTimerGuid,
                 CooldownTimerId = DefaultCooldownTimerGuid,
                 DebugApiErrors = false,
@@ -1717,12 +1727,38 @@ public class CPHInline
         return Path.Combine(GetDataDirectory(), StreamElementsJwtFileName);
     }
 
+    protected virtual string GetAudioAssetsDirectory()
+    {
+        return Path.Combine(Path.Combine(GetDataDirectory(), PluginAssetsFolderName), PluginAudioFolderName);
+    }
+
+    private string ResolveAudioFilePath(string rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+            return "";
+
+        string trimmed = rawPath.Trim().Trim('"');
+        if (Path.IsPathRooted(trimmed))
+            return trimmed;
+
+        string inAudioDir = Path.Combine(GetAudioAssetsDirectory(), trimmed);
+        if (File.Exists(inAudioDir))
+            return inAudioDir;
+
+        string inPluginRoot = Path.Combine(GetPluginRootDirectory(), trimmed);
+        if (File.Exists(inPluginRoot))
+            return inPluginRoot;
+
+        return inAudioDir;
+    }
+
     private void EnsurePluginDirectoryAndReadmeLink()
     {
         try
         {
             string pluginRoot = Path.GetFullPath(GetPluginRootDirectory());
             Directory.CreateDirectory(pluginRoot);
+            Directory.CreateDirectory(GetAudioAssetsDirectory());
 
             string lnkPath = Path.Combine(pluginRoot, PluginReadmeLinkFileName);
             if (File.Exists(lnkPath))
@@ -2715,13 +2751,13 @@ public class CPHInline
         if (string.IsNullOrWhiteSpace(filePath))
             return false;
 
-        string trimmed = filePath.Trim().Trim('"');
-        if (!File.Exists(trimmed))
+        string resolved = ResolveAudioFilePath(filePath);
+        if (string.IsNullOrWhiteSpace(resolved) || !File.Exists(resolved))
             return false;
 
         try
         {
-            uri = new Uri(Path.GetFullPath(trimmed), UriKind.Absolute);
+            uri = new Uri(Path.GetFullPath(resolved), UriKind.Absolute);
             return true;
         }
         catch
@@ -7064,7 +7100,7 @@ public class CPHInline
             txtStatus.Text = "⏹ Alle Sounds & Hintergrundmusik gestoppt.";
         };
 
-        Action<TextBox, string, string, string, bool> wireSoundSlot = delegate(TextBox targetBox, string browseBtnName, string testBtnName, string clearBtnName, bool isBgm)
+        Action<TextBox, string, string, string, bool, string> wireSoundSlot = delegate(TextBox targetBox, string browseBtnName, string testBtnName, string clearBtnName, bool isBgm, string canonicalFileName)
         {
             var btnBrowse = (Button)win.FindName(browseBtnName);
             var btnTest = (Button)win.FindName(testBtnName);
@@ -7076,23 +7112,43 @@ public class CPHInline
                 {
                     try
                     {
+                        string audioDir = GetAudioAssetsDirectory();
+                        Directory.CreateDirectory(audioDir);
+
                         var dlg = new Microsoft.Win32.OpenFileDialog
                         {
-                            Title = "Audiodatei auswählen",
+                            Title = "Audiodatei auswählen (wird in data\\assets\\audio\\ gespeichert)",
                             Filter = "Audio-Dateien (*.mp3;*.wav;*.wma;*.m4a;*.aac)|*.mp3;*.wav;*.wma;*.m4a;*.aac|Alle Dateien (*.*)|*.*",
-                            CheckFileExists = true
+                            CheckFileExists = true,
+                            InitialDirectory = audioDir
                         };
-                        string existing = (targetBox.Text ?? "").Trim().Trim('"');
+                        string existing = ResolveAudioFilePath(targetBox.Text);
                         if (!string.IsNullOrEmpty(existing))
                         {
-                            string dir = Path.GetDirectoryName(existing);
-                            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
-                                dlg.InitialDirectory = dir;
+                            string dirPath = Path.GetDirectoryName(existing);
+                            if (!string.IsNullOrEmpty(dirPath) && Directory.Exists(dirPath))
+                                dlg.InitialDirectory = dirPath;
                         }
                         if (dlg.ShowDialog(win) == true)
                         {
-                            targetBox.Text = dlg.FileName;
-                            txtStatus.Text = "🎵 Audiodatei ausgewählt: " + Path.GetFileName(dlg.FileName);
+                            string srcFull = Path.GetFullPath(dlg.FileName);
+                            string audioDirFull = Path.GetFullPath(audioDir).TrimEnd('\\') + "\\";
+                            if (srcFull.StartsWith(audioDirFull, StringComparison.OrdinalIgnoreCase))
+                            {
+                                targetBox.Text = Path.GetFileName(srcFull);
+                                txtStatus.Text = "🎵 Audiodatei gewählt: data\\assets\\audio\\" + Path.GetFileName(srcFull);
+                            }
+                            else
+                            {
+                                string ext = Path.GetExtension(srcFull);
+                                string targetName = !string.IsNullOrWhiteSpace(canonicalFileName)
+                                    ? (Path.GetFileNameWithoutExtension(canonicalFileName) + (string.IsNullOrEmpty(ext) ? ".mp3" : ext.ToLowerInvariant()))
+                                    : Path.GetFileName(srcFull);
+                                string destFull = Path.Combine(audioDir, targetName);
+                                File.Copy(srcFull, destFull, true);
+                                targetBox.Text = targetName;
+                                txtStatus.Text = "🎵 Gespeichert unter data\\assets\\audio\\" + targetName;
+                            }
                         }
                     }
                     catch (Exception ex)
@@ -7106,20 +7162,21 @@ public class CPHInline
             {
                 btnTest.Click += delegate
                 {
-                    string path = (targetBox.Text ?? "").Trim().Trim('"');
-                    if (string.IsNullOrEmpty(path))
+                    string raw = (targetBox.Text ?? "").Trim().Trim('"');
+                    if (string.IsNullOrEmpty(raw))
                     {
                         txtStatus.Text = "ℹ️ Kein Sound-Pfad hinterlegt.";
                         return;
                     }
-                    if (!File.Exists(path))
+                    string resolved = ResolveAudioFilePath(raw);
+                    if (!File.Exists(resolved))
                     {
-                        txtStatus.Text = "⚠️ Datei nicht gefunden: " + Path.GetFileName(path);
+                        txtStatus.Text = "⚠️ Datei nicht gefunden in data\\assets\\audio\\: " + Path.GetFileName(resolved);
                         return;
                     }
                     int vol = isBgm ? (int)sldBgmVol.Value : (int)sldSfxVol.Value;
-                    PreviewAudioFile(path, vol, isBgm);
-                    txtStatus.Text = (isBgm ? "🔁 BGM-Vorschau läuft: " : "▶ SFX-Vorschau: ") + Path.GetFileName(path);
+                    PreviewAudioFile(resolved, vol, isBgm);
+                    txtStatus.Text = (isBgm ? "🔁 BGM-Vorschau läuft: " : "▶ SFX-Vorschau: ") + Path.GetFileName(resolved);
                 };
             }
 
@@ -7133,14 +7190,14 @@ public class CPHInline
             }
         };
 
-        wireSoundSlot(txtSndStart, "BtnBrowseSndStart", "BtnTestSndStart", "BtnClearSndStart", false);
-        wireSoundSlot(txtSndAbort, "BtnBrowseSndAbort", "BtnTestSndAbort", "BtnClearSndAbort", false);
-        wireSoundSlot(txtSndSuccess, "BtnBrowseSndSuccess", "BtnTestSndSuccess", "BtnClearSndSuccess", false);
-        wireSoundSlot(txtSndPartial, "BtnBrowseSndPartial", "BtnTestSndPartial", "BtnClearSndPartial", false);
-        wireSoundSlot(txtSndFailed, "BtnBrowseSndFailed", "BtnTestSndFailed", "BtnClearSndFailed", false);
-        wireSoundSlot(txtSndBgmWaiting, "BtnBrowseSndBgmWaiting", "BtnTestSndBgmWaiting", "BtnClearSndBgmWaiting", true);
-        wireSoundSlot(txtSndBgmHeist, "BtnBrowseSndBgmHeist", "BtnTestSndBgmHeist", "BtnClearSndBgmHeist", true);
-        wireSoundSlot(txtSndBgmGetaway, "BtnBrowseSndBgmGetaway", "BtnTestSndBgmGetaway", "BtnClearSndBgmGetaway", true);
+        wireSoundSlot(txtSndStart, "BtnBrowseSndStart", "BtnTestSndStart", "BtnClearSndStart", false, DefaultSoundStartFile);
+        wireSoundSlot(txtSndAbort, "BtnBrowseSndAbort", "BtnTestSndAbort", "BtnClearSndAbort", false, DefaultSoundAbortFile);
+        wireSoundSlot(txtSndSuccess, "BtnBrowseSndSuccess", "BtnTestSndSuccess", "BtnClearSndSuccess", false, DefaultSoundSuccessFile);
+        wireSoundSlot(txtSndPartial, "BtnBrowseSndPartial", "BtnTestSndPartial", "BtnClearSndPartial", false, DefaultSoundPartialFile);
+        wireSoundSlot(txtSndFailed, "BtnBrowseSndFailed", "BtnTestSndFailed", "BtnClearSndFailed", false, DefaultSoundFailedFile);
+        wireSoundSlot(txtSndBgmWaiting, "BtnBrowseSndBgmWaiting", "BtnTestSndBgmWaiting", "BtnClearSndBgmWaiting", true, DefaultSoundBgmWaitingFile);
+        wireSoundSlot(txtSndBgmHeist, "BtnBrowseSndBgmHeist", "BtnTestSndBgmHeist", "BtnClearSndBgmHeist", true, DefaultSoundBgmHeistFile);
+        wireSoundSlot(txtSndBgmGetaway, "BtnBrowseSndBgmGetaway", "BtnTestSndBgmGetaway", "BtnClearSndBgmGetaway", true, DefaultSoundBgmGetawayFile);
 
         // Tab 2 radio card events
         rbPtsSb.Checked += delegate { updateProviderState(); };
