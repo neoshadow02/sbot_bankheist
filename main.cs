@@ -352,6 +352,22 @@ public class CPHInline
 
     // =========================================================================
     // ENTRY POINT 1: CHAT COMMAND
+    private bool IsDebugModeEnabled()
+    {
+        try
+        {
+            string dbg = GetConfigString("heistDebugApiErrors", "false").Trim().ToLowerInvariant();
+            return dbg == "true" || dbg == "1" || dbg == "yes" || dbg == "on";
+        }
+        catch { return false; }
+    }
+
+    private void LogDebug(string message)
+    {
+        if (string.IsNullOrEmpty(message) || !IsDebugModeEnabled()) return;
+        try { CPH.LogInfo($"{LogTag} [DEBUG] {SanitizeLogText(message)}"); } catch { }
+    }
+
     // =========================================================================
     public bool Execute()
     {
@@ -367,6 +383,7 @@ public class CPHInline
         // Sync any settings passed via Sub-Action arguments into persistent globals
         // so timer-triggered methods (ExecuteHeist / ResetCooldown / CheckForUpdate) always see fresh values
         SyncSettingsFromArgs(lang);
+        LogDebug($"Execute: cmd='{usedCommand}', user='{GetArgString("user")}', rawInput='{rawInput}', lang='{lang}'");
 
         // Canonical standalone update commands if bound directly to Execute() (e.g. "!heistGetUpdate", "!heistUpdate")
         if (usedCommandLower.EndsWith("getupdate", StringComparison.Ordinal))
@@ -616,6 +633,7 @@ public class CPHInline
         string usedCommand = CPH.GetGlobalVar<string>(VarUsedCommand, false);
         if (string.IsNullOrEmpty(usedCommand))
             usedCommand = DefaultCommand;
+        LogDebug($"ExecuteHeist started (cmd='{usedCommand}', lang='{lang}').");
 
         string pointsVariable = GetConfigString("heistPointsVariable", "userPoints");
         int minParticipants = Math.Max(1, GetConfigInt("heistMinParticipants", 1));
