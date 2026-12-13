@@ -28,10 +28,10 @@
   },
   "openGuiAction": "[Bankheist] - Settings GUI - Open GUI",
   "vars": {
-    "scriptVersion": "heist_script_version",
-    "updateChannel": "heist_update_channel",
-    "installedDevSha": "heist_installed_dev_sha",
-    "language": "heistLanguage"
+    "scriptVersion": "sbot_bankheist_script_version",
+    "updateChannel": "sbot_bankheist_update_channel",
+    "installedDevSha": "sbot_bankheist_installed_dev_sha",
+    "language": "sbot_bankheist_language"
   },
   "hasOverlay": false,
   "tags": [

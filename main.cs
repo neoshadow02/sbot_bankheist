@@ -86,22 +86,26 @@ public class CPHInline
     private const string DefaultJoinTimerGuid = "0d960e11-bfcd-4ed0-8401-84057c32accb";
     private const string DefaultCooldownTimerGuid = "f9aca711-29c1-4dda-bb56-db62f88a9064";
 
-    private const string VarHeistActive = "heist_active";
-    private const string VarHeistExecuting = "heist_executing";
-    private const string VarCooldownActive = "heist_cooldown_active";
-    private const string VarParticipants = "heist_participants";
-    private const string VarStartTimeIso = "heist_start_time_iso";
-    private const string VarLastRunIso = "heist_last_run_iso";
-    private const string VarUsedCommand = "heist_used_command";
-    private const string VarScriptVersion = "heist_script_version";
-    private const string VarLatestVersion = "heist_latest_version";
-    private const string VarUpdateAvailable = "heist_update_available";
-    private const string VarLastUpdateCheckIso = "heist_last_update_check_iso";
-    private const string VarLastManualUpdateIso = "heist_last_manual_update_iso";
-    private const string VarUpdateChannel = "heist_update_channel";
-    private const string VarInstalledDevSha = "heist_installed_dev_sha";
-    private const string VarLastDownloadedDevSha = "heist_last_downloaded_dev_sha";
-    private const string VarLatestDevSha = "heist_latest_dev_sha";
+    private const string GlobalPrefix = "sbot_bankheist_";
+    private const string LegacyGlobalPrefix = "heist_";
+    private const string VarHeistActive = GlobalPrefix + "active";
+    private const string VarHeistExecuting = GlobalPrefix + "executing";
+    private const string VarCooldownActive = GlobalPrefix + "cooldown_active";
+    private const string VarParticipants = GlobalPrefix + "participants";
+    private const string VarStartTimeIso = GlobalPrefix + "start_time_iso";
+    private const string VarLastRunIso = GlobalPrefix + "last_run_iso";
+    private const string VarUsedCommand = GlobalPrefix + "used_command";
+    private const string VarLanguage = GlobalPrefix + "language";
+    private const string VarWordPoints = GlobalPrefix + "word_points";
+    private const string VarScriptVersion = GlobalPrefix + "script_version";
+    private const string VarLatestVersion = GlobalPrefix + "latest_version";
+    private const string VarUpdateAvailable = GlobalPrefix + "update_available";
+    private const string VarLastUpdateCheckIso = GlobalPrefix + "last_update_check_iso";
+    private const string VarLastManualUpdateIso = GlobalPrefix + "last_manual_update_iso";
+    private const string VarUpdateChannel = GlobalPrefix + "update_channel";
+    private const string VarInstalledDevSha = GlobalPrefix + "installed_dev_sha";
+    private const string VarLastDownloadedDevSha = GlobalPrefix + "last_downloaded_dev_sha";
+    private const string VarLatestDevSha = GlobalPrefix + "latest_dev_sha";
 
     private const string RoleBroadcaster = "broadcaster";
     private const string RoleMod = "mod";
@@ -2433,9 +2437,9 @@ public class CPHInline
         {
             string wordVal = rawWordObj != null ? rawWordObj.ToString().Trim() : "";
             if (!string.IsNullOrEmpty(wordVal))
-                CPH.SetGlobalVar("heistWordPoints", wordVal, true);
+                CPH.SetGlobalVar(VarWordPoints, wordVal, true);
             else
-                CPH.UnsetGlobalVar("heistWordPoints", true);
+                CPH.UnsetGlobalVar(VarWordPoints, true);
         }
 
         // In custom mode, persist all custom message arguments so timer callbacks (ExecuteHeist / ResetCooldown) use them
@@ -3373,7 +3377,9 @@ public class CPHInline
         if (!string.IsNullOrEmpty(argLang))
             return NormalizeLanguage(argLang);
 
-        string globalLang = GetGlobalStringRaw("heistLanguage");
+        string globalLang = GetGlobalStringRaw(VarLanguage);
+        if (string.IsNullOrEmpty(globalLang))
+            globalLang = GetGlobalStringRaw("heistLanguage");
         if (!string.IsNullOrEmpty(globalLang))
             return NormalizeLanguage(globalLang);
 
@@ -3386,7 +3392,9 @@ public class CPHInline
         if (settings != null && !string.IsNullOrEmpty(settings.Language))
             return NormalizeLanguage(settings.Language);
 
-        string globalLang = GetGlobalStringRaw("heistLanguage");
+        string globalLang = GetGlobalStringRaw(VarLanguage);
+        if (string.IsNullOrEmpty(globalLang))
+            globalLang = GetGlobalStringRaw("heistLanguage");
         return !string.IsNullOrEmpty(globalLang) ? NormalizeLanguage(globalLang) : "de";
     }
 
@@ -4742,7 +4750,7 @@ public class CPHInline
             CachedSettingsWriteUtc = File.GetLastWriteTimeUtc(path);
 
             CPH.SetGlobalVar(VarUpdateChannel, normalized.UpdateChannel, true);
-            CPH.SetGlobalVar("heistLanguage", normalized.Language, true);
+            CPH.SetGlobalVar(VarLanguage, normalized.Language, true);
             return true;
         }
         catch (Exception ex)
@@ -5348,8 +5356,8 @@ public class CPHInline
             new PluginVarDescriptor(VarStartTimeIso, "Live-Heist (Runtime)", "string", "", "Startzeitpunkt des laufenden Heists (ISO-8601 UTC, nicht persistent)", false),
             new PluginVarDescriptor(VarUsedCommand, "Live-Heist (Runtime)", "string", "", "Verwendeter Start-Befehl der laufenden Runde (nicht persistent)", false),
             new PluginVarDescriptor(VarLastRunIso, "Verlauf & Sprache", "string", "", "Zeitpunkt des zuletzt durchgeführten Bankheists (ISO-8601 UTC)"),
-            new PluginVarDescriptor("heistLanguage", "Verlauf & Sprache", "string", "de", "Gespeicherte Sprache (Legacy / Sync)"),
-            new PluginVarDescriptor("heistWordPoints", "Verlauf & Sprache", "string", "", "Benutzerdefinierte Punkte-Bezeichnung (Legacy)"),
+            new PluginVarDescriptor(VarLanguage, "Verlauf & Sprache", "string", "de", "Gespeicherte Sprache (Sync)"),
+            new PluginVarDescriptor(VarWordPoints, "Verlauf & Sprache", "string", "", "Benutzerdefinierte Punkte-Bezeichnung"),
             new PluginVarDescriptor(VarScriptVersion, "Updater & System", "string", ScriptVersion, "Installierte Script-Version"),
             new PluginVarDescriptor(VarLatestVersion, "Updater & System", "string", "", "Zuletzt ermittelte Zielversion"),
             new PluginVarDescriptor(VarUpdateAvailable, "Updater & System", "string", "false", "Update verfügbar (true / false)"),
