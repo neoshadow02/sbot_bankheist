@@ -5,7 +5,9 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -24,8 +26,11 @@ public class CPHInline
     // =========================================================================
     // CONSTANTS & MODELS
     // =========================================================================
-    private const string ScriptVersion = "3.0.0";
+    private const string ScriptVersion = "3.0.0-dev";
+    private const string LogTag = "[Bankheist]";
+    private const string BuiltDevSha = ""; // Set during dev build/export (7-40 hex chars); empty on stable releases
     private const string DefaultUpdateChannel = "stable";
+    private const bool RequireSha256Verification = true; // Strict supply-chain integrity check against SHA256SUMS
     private const string GitHubRepoOwner = "neoshadow02";
     private const string GitHubRepoName = "sbot_bankheist";
     private const string GitHubRepoUrl = "https://github.com/" + GitHubRepoOwner + "/" + GitHubRepoName;
@@ -44,6 +49,17 @@ public class CPHInline
     private const string PluginsRootFolderName = "plugins";
     private const string PluginUpdatesFolderName = "updates";
     private const string PluginDataFolderName = "data";
+    private const string PluginAssetsFolderName = "assets";
+    private const string PluginAudioFolderName = "audio";
+    private const string RelativeAudioPrefix = @".\data\assets\audio\";
+    private const string DefaultSoundStartFile = "01_sfx_start_lobby.mp3";
+    private const string DefaultSoundAbortFile = "02_sfx_abort.mp3";
+    private const string DefaultSoundSuccessFile = "03_sfx_successful.mp3";
+    private const string DefaultSoundPartialFile = "04_sfx_partially_successful.mp3";
+    private const string DefaultSoundFailedFile = "05_sfx_failed.mp3";
+    private const string DefaultSoundBgmWaitingFile = "06_bgm_waiting_for_start.mp3";
+    private const string DefaultSoundBgmHeistFile = "07_bgm_while_the_heist.mp3";
+    private const string DefaultSoundBgmGetawayFile = "08_bgm_while_getaway.mp3";
     private const string PluginBackupsFolderName = "backups";
     private const string PluginSettingsFileName = "settings.json";
     private const string PluginReadmeLinkFileName = "readme.lnk";
@@ -51,6 +67,7 @@ public class CPHInline
     private const string GitHubTokenFileName = "github_token.txt";
     private const string StreamElementsJwtFileName = "streamelements_jwt.txt";
     private const string GitHubTokenEnvVar = "SBOT_BANKHEIST_GITHUB_TOKEN";
+    private const string Sha256SumsFileName = "SHA256SUMS";
 
     private const int MaxSettingsBackups = 10;
     private const int UpdateCheckIntervalHours = 24;
@@ -59,6 +76,7 @@ public class CPHInline
     private const int UpdateDownloadTimeoutMs = 10000;
     private const int MaxChatMessageLength = 490;
     private const int MaxReleaseJsonBytes = 512 * 1024;             // 512 KB
+    private const int MaxSha256SumsBytes = 64 * 1024;               // 64 KB
     private const int MaxImportDownloadBytes = 2 * 1024 * 1024;     // 2 MB
     private const int MaxImportDecompressedBytes = 4 * 1024 * 1024; // 4 MB (zip-bomb protection)
 
@@ -82,6 +100,7 @@ public class CPHInline
     private const string VarLastManualUpdateIso = "heist_last_manual_update_iso";
     private const string VarUpdateChannel = "heist_update_channel";
     private const string VarInstalledDevSha = "heist_installed_dev_sha";
+    private const string VarLastDownloadedDevSha = "heist_last_downloaded_dev_sha";
     private const string VarLatestDevSha = "heist_latest_dev_sha";
 
     private const string RoleBroadcaster = "broadcaster";
@@ -94,6 +113,7 @@ public class CPHInline
     private static readonly object UiLock = new object();
     private static readonly object RngLock = new object();
     private static readonly Random Rng = new Random();
+    private static volatile bool HeistAbortRequested = false;
 
     private static BankheistSettings CachedSettings;
     private static DateTime CachedSettingsWriteUtc = DateTime.MinValue;
@@ -127,7 +147,7 @@ public class CPHInline
         "heistMsgSetupStarted", "heistMsgSetupCompleted", "heistMsgSetupDenied",
         "heistMsgStart", "heistMsgJoined", "heistMsgReminder",
         "heistMsgNotEnoughPoints", "heistMsgInvalidBet", "heistMsgCooldown",
-        "heistMsgAlreadyIn", "heistMsgNotEnoughPlayers", "heistMsgProgress",
+        "heistMsgAlreadyIn", "heistMsgNotEnoughPlayers", "heistMsgProgress", "heistMsgGetaway",
         "heistMsgSuccess", "heistMsgPartial", "heistMsgFailed",
         "heistMsgStatusActive", "heistMsgStatusCooldown", "heistMsgStatusIdle",
         "heistMsgNobodySurvivors", "heistMsgNobodyCaught", "heistMsgPointsApiError",
@@ -146,6 +166,14 @@ public class CPHInline
 
     private sealed class BankheistSettings
     {
+        public BankheistSettings()
+        {
+            SoundsEnabled = true;
+            SoundSfxVolume = 80;
+            SoundBgmVolume = 40;
+            SurvivalBonusStepPlayers = 1;
+        }
+
         public int SchemaVersion { get; set; }
         public string PointsSystem { get; set; }
         public string PointsVariable { get; set; }
@@ -159,12 +187,28 @@ public class CPHInline
         public int MinParticipants { get; set; }
         public double WinMultiplier { get; set; }
         public int JoinTime { get; set; }
+        public int HeistDuration { get; set; }
+        public int GetawayDuration { get; set; }
         public int Cooldown { get; set; }
 
         public int ChanceBroadcaster { get; set; }
         public int ChanceMod { get; set; }
         public int ChanceVip { get; set; }
         public int ChanceUser { get; set; }
+        public double SurvivalBonusPerStep { get; set; }
+        public int SurvivalBonusStepPlayers { get; set; }
+
+        public bool SoundsEnabled { get; set; }
+        public int SoundSfxVolume { get; set; }
+        public int SoundBgmVolume { get; set; }
+        public string SoundStart { get; set; }
+        public string SoundAbort { get; set; }
+        public string SoundSuccess { get; set; }
+        public string SoundPartial { get; set; }
+        public string SoundFailed { get; set; }
+        public string SoundBgmWaiting { get; set; }
+        public string SoundBgmHeist { get; set; }
+        public string SoundBgmGetaway { get; set; }
 
         public string JoinTimerId { get; set; }
         public string CooldownTimerId { get; set; }
@@ -193,11 +237,26 @@ public class CPHInline
                 MinParticipants = 1,
                 WinMultiplier = 1.8,
                 JoinTime = 120,
+                HeistDuration = 0,
+                GetawayDuration = 0,
                 Cooldown = 600,
                 ChanceBroadcaster = 95,
                 ChanceMod = 80,
                 ChanceVip = 70,
                 ChanceUser = 50,
+                SurvivalBonusPerStep = 0.0,
+                SurvivalBonusStepPlayers = 1,
+                SoundsEnabled = true,
+                SoundSfxVolume = 80,
+                SoundBgmVolume = 40,
+                SoundStart = RelativeAudioPrefix + DefaultSoundStartFile,
+                SoundAbort = RelativeAudioPrefix + DefaultSoundAbortFile,
+                SoundSuccess = RelativeAudioPrefix + DefaultSoundSuccessFile,
+                SoundPartial = RelativeAudioPrefix + DefaultSoundPartialFile,
+                SoundFailed = RelativeAudioPrefix + DefaultSoundFailedFile,
+                SoundBgmWaiting = RelativeAudioPrefix + DefaultSoundBgmWaitingFile,
+                SoundBgmHeist = RelativeAudioPrefix + DefaultSoundBgmHeistFile,
+                SoundBgmGetaway = RelativeAudioPrefix + DefaultSoundBgmGetawayFile,
                 JoinTimerId = DefaultJoinTimerGuid,
                 CooldownTimerId = DefaultCooldownTimerGuid,
                 DebugApiErrors = false,
@@ -225,11 +284,26 @@ public class CPHInline
                 MinParticipants = MinParticipants,
                 WinMultiplier = WinMultiplier,
                 JoinTime = JoinTime,
+                HeistDuration = HeistDuration,
+                GetawayDuration = GetawayDuration,
                 Cooldown = Cooldown,
                 ChanceBroadcaster = ChanceBroadcaster,
                 ChanceMod = ChanceMod,
                 ChanceVip = ChanceVip,
                 ChanceUser = ChanceUser,
+                SurvivalBonusPerStep = SurvivalBonusPerStep,
+                SurvivalBonusStepPlayers = SurvivalBonusStepPlayers,
+                SoundsEnabled = SoundsEnabled,
+                SoundSfxVolume = SoundSfxVolume,
+                SoundBgmVolume = SoundBgmVolume,
+                SoundStart = SoundStart,
+                SoundAbort = SoundAbort,
+                SoundSuccess = SoundSuccess,
+                SoundPartial = SoundPartial,
+                SoundFailed = SoundFailed,
+                SoundBgmWaiting = SoundBgmWaiting,
+                SoundBgmHeist = SoundBgmHeist,
+                SoundBgmGetaway = SoundBgmGetaway,
                 JoinTimerId = JoinTimerId,
                 CooldownTimerId = CooldownTimerId,
                 DebugApiErrors = DebugApiErrors,
@@ -278,6 +352,22 @@ public class CPHInline
 
     // =========================================================================
     // ENTRY POINT 1: CHAT COMMAND
+    private bool IsDebugModeEnabled()
+    {
+        try
+        {
+            string dbg = GetConfigString("heistDebugApiErrors", "false").Trim().ToLowerInvariant();
+            return dbg == "true" || dbg == "1" || dbg == "yes" || dbg == "on";
+        }
+        catch { return false; }
+    }
+
+    private void LogDebug(string message)
+    {
+        if (string.IsNullOrEmpty(message) || !IsDebugModeEnabled()) return;
+        try { CPH.LogInfo($"{LogTag} [DEBUG] {SanitizeLogText(message)}"); } catch { }
+    }
+
     // =========================================================================
     public bool Execute()
     {
@@ -293,6 +383,7 @@ public class CPHInline
         // Sync any settings passed via Sub-Action arguments into persistent globals
         // so timer-triggered methods (ExecuteHeist / ResetCooldown / CheckForUpdate) always see fresh values
         SyncSettingsFromArgs(lang);
+        LogDebug($"Execute: cmd='{usedCommand}', user='{GetArgString("user")}', rawInput='{rawInput}', lang='{lang}'");
 
         // Canonical standalone update commands if bound directly to Execute() (e.g. "!heistGetUpdate", "!heistUpdate")
         if (usedCommandLower.EndsWith("getupdate", StringComparison.Ordinal))
@@ -364,6 +455,15 @@ public class CPHInline
         if (rawInput == "status")
         {
             ProcessStatus(usedCommand, joinTimeSeconds, cooldownSeconds, minBet, maxBet, lang);
+            return true;
+        }
+
+        // Guard against joining while the heist is already executing (Heist / Getaway phase)
+        if (CPH.GetGlobalVar<bool>(VarHeistExecuting, false))
+        {
+            string msgProgress = Msg("heistMsgProgress", lang);
+            if (!string.IsNullOrEmpty(msgProgress))
+                SafeSendMessage(msgProgress.Replace("%command%", usedCommand));
             return true;
         }
 
@@ -496,6 +596,7 @@ public class CPHInline
 
         if (startedNewLobby)
         {
+            HeistAbortRequested = false;
             string msgStart = Msg("heistMsgStart", lang);
             SafeSendMessage(
                 msgStart
@@ -503,6 +604,8 @@ public class CPHInline
                     .Replace("%remainingTime%", joinTimeSeconds.ToString(CultureInfo.InvariantCulture))
                     .Replace("%command%", usedCommand));
 
+            PlayConfiguredSfx("heistSoundStart");
+            PlayConfiguredBgm("heistSoundBgmWaiting");
             StartTimer(joinTimerId, DefaultJoinTimerName, joinTimeSeconds);
         }
         else
@@ -530,6 +633,7 @@ public class CPHInline
         string usedCommand = CPH.GetGlobalVar<string>(VarUsedCommand, false);
         if (string.IsNullOrEmpty(usedCommand))
             usedCommand = DefaultCommand;
+        LogDebug($"ExecuteHeist started (cmd='{usedCommand}', lang='{lang}').");
 
         string pointsVariable = GetConfigString("heistPointsVariable", "userPoints");
         int minParticipants = Math.Max(1, GetConfigInt("heistMinParticipants", 1));
@@ -538,17 +642,22 @@ public class CPHInline
             winMultiplier = 1.8;
 
         int cooldownSeconds = Math.Max(0, GetConfigInt("heistCooldown", 300));
+        int heistDurationSeconds = Math.Max(0, GetConfigInt("heistHeistDuration", 0));
+        int getawayDurationSeconds = Math.Max(0, GetConfigInt("heistGetawayDuration", 0));
         string cooldownTimerId = GetConfigString("heistCooldownTimerId", "").Trim();
         int chanceBroadcaster = ClampPercentage(GetConfigInt("heistChanceBroadcaster", 95));
         int chanceMod = ClampPercentage(GetConfigInt("heistChanceMod", 80));
         int chanceVip = ClampPercentage(GetConfigInt("heistChanceVip", 70));
         int chanceUser = ClampPercentage(GetConfigInt("heistChanceUser", 50));
+        double survivalBonusPerStep = ClampSurvivalBonus(GetConfigDouble("heistSurvivalBonusPerStep", 0.0));
+        int survivalBonusStepPlayers = Math.Max(1, GetConfigInt("heistSurvivalBonusStepPlayers", 1));
 
         string nobodySurvivors = Msg("heistMsgNobodySurvivors", lang);
         string nobodyCaught = Msg("heistMsgNobodyCaught", lang);
         string msgPointsApiError = Msg("heistMsgPointsApiError", lang);
         string msgNotEnoughPlayers = Msg("heistMsgNotEnoughPlayers", lang);
         string msgProgress = Msg("heistMsgProgress", lang);
+        string msgGetaway = Msg("heistMsgGetaway", lang);
         string msgSuccess = Msg("heistMsgSuccess", lang);
         string msgPartial = Msg("heistMsgPartial", lang);
         string msgFailed = Msg("heistMsgFailed", lang);
@@ -561,6 +670,9 @@ public class CPHInline
 
         if (participants.Count < minParticipants)
         {
+            StopBgmAudio();
+            PlayConfiguredSfx("heistSoundAbort");
+
             SafeSendMessage(
                 msgNotEnoughPlayers
                     .Replace("%minPlayers%", minParticipants.ToString(CultureInfo.InvariantCulture))
@@ -584,11 +696,39 @@ public class CPHInline
             return true;
         }
 
+        HeistAbortRequested = false;
         CPH.SetGlobalVar(VarHeistExecuting, true, false);
         try
         {
+            // Phase 1: Heist
             SafeSendMessage(msgProgress.Replace("%command%", usedCommand));
+            PlayConfiguredBgm("heistSoundBgmHeist");
+            if (heistDurationSeconds > 0 && !WaitPhaseInterruptible(heistDurationSeconds))
+                return true;
 
+            // Phase 2: Getaway
+            if (getawayDurationSeconds > 0)
+            {
+                if (!string.IsNullOrEmpty(msgGetaway))
+                    SafeSendMessage(msgGetaway.Replace("%command%", usedCommand));
+                PlayConfiguredBgm("heistSoundBgmGetaway");
+                if (!WaitPhaseInterruptible(getawayDurationSeconds))
+                    return true;
+            }
+
+            if (HeistAbortRequested)
+                return true;
+
+            StopBgmAudio();
+
+            int validParticipantCount = 0;
+            foreach (var p in participants.Values)
+            {
+                if (p != null && p.Bet > 0)
+                    validParticipantCount++;
+            }
+
+            double crewBonus = CalculateCrewSurvivalBonus(validParticipantCount, survivalBonusPerStep, survivalBonusStepPlayers);
             var survivors = new List<string>();
             var caught = new List<string>();
             long totalPayout = 0;
@@ -599,19 +739,24 @@ public class CPHInline
                 if (participant == null || participant.Bet <= 0)
                     continue;
 
-                int survivalChance = GetSurvivalChanceForRole(
+                int baseChance = GetSurvivalChanceForRole(
                     participant.Role,
                     chanceBroadcaster,
                     chanceMod,
                     chanceVip,
                     chanceUser);
+                double effectiveChance = CalculateEffectiveSurvivalChance(
+                    baseChance,
+                    validParticipantCount,
+                    survivalBonusPerStep,
+                    survivalBonusStepPlayers);
 
                 string safeUser = SanitizeUserName(participant.UserName);
-                int roll = NextRandomPercent();
-                if (roll <= survivalChance)
+                double roll = NextRandomPercentDouble();
+                if (roll < effectiveChance)
                 {
                     long winAmount = CalculatePayout(participant.Bet, winMultiplier);
-                    DebugLog($"{SanitizeLogText(safeUser)} ({participant.Role}, {survivalChance}%) WON! Roll: {roll} | Bet: {participant.Bet} | Multiplier: {winMultiplier} | Payout: {winAmount}");
+                    DebugLog($"{SanitizeLogText(safeUser)} ({participant.Role}, {baseChance}% + {crewBonus.ToString("0.##", CultureInfo.InvariantCulture)}% = {effectiveChance.ToString("0.##", CultureInfo.InvariantCulture)}%) WON! Roll: {roll.ToString("0.00", CultureInfo.InvariantCulture)} | Bet: {participant.Bet} | Multiplier: {winMultiplier} | Payout: {winAmount}");
 
                     if (!AddUserPoints(participant.UserId, participant.UserName, pointsVariable, winAmount))
                     {
@@ -624,7 +769,7 @@ public class CPHInline
                 }
                 else
                 {
-                    DebugLog($"{SanitizeLogText(safeUser)} ({participant.Role}, {survivalChance}%) lost (caught). Roll: {roll} | Bet: {participant.Bet}.");
+                    DebugLog($"{SanitizeLogText(safeUser)} ({participant.Role}, {baseChance}% + {crewBonus.ToString("0.##", CultureInfo.InvariantCulture)}% = {effectiveChance.ToString("0.##", CultureInfo.InvariantCulture)}%) lost (caught). Roll: {roll.ToString("0.00", CultureInfo.InvariantCulture)} | Bet: {participant.Bet}.");
                     caught.Add(safeUser);
                 }
             }
@@ -633,12 +778,22 @@ public class CPHInline
             string caughtText = caught.Count > 0 ? string.Join(", ", caught) : nobodyCaught;
 
             string selectedTemplate;
+            string outcomeSoundKey;
             if (survivors.Count > 0 && caught.Count == 0)
+            {
                 selectedTemplate = msgSuccess;
+                outcomeSoundKey = "heistSoundSuccess";
+            }
             else if (survivors.Count > 0 && caught.Count > 0)
+            {
                 selectedTemplate = msgPartial;
+                outcomeSoundKey = "heistSoundPartial";
+            }
             else
+            {
                 selectedTemplate = msgFailed;
+                outcomeSoundKey = "heistSoundFailed";
+            }
 
             string finalMsg = selectedTemplate
                 .Replace("%survivors%", survivorsText)
@@ -646,6 +801,7 @@ public class CPHInline
                 .Replace("%payout%", totalPayout.ToString(CultureInfo.InvariantCulture))
                 .Replace("%command%", usedCommand);
 
+            PlayConfiguredSfx(outcomeSoundKey);
             SafeSendMessage(finalMsg);
             if (payoutError)
                 SafeSendMessage(msgPointsApiError.Replace("%command%", usedCommand));
@@ -848,22 +1004,51 @@ public class CPHInline
     // =========================================================================
     // COMMAND HANDLERS & UPDATE SYSTEM
     // =========================================================================
+    private bool IsTwitchCommandSource()
+    {
+        string source = GetArgString("commandSource").ToLowerInvariant();
+        return source == "twitch" || source == "twitchwhisper" || source == "whisper";
+    }
+
+    private bool HasVerifiedChatCommandContext()
+    {
+        string source = GetArgString("commandSource");
+        string userId = GetArgString("userId");
+        return !string.IsNullOrEmpty(source) && !string.IsNullOrEmpty(userId);
+    }
+
+    private bool IsDirectManualEditorTest()
+    {
+        string userId = GetArgString("userId");
+        string userName = GetArgString("user");
+        if (string.IsNullOrEmpty(userName))
+            userName = GetArgString("userName");
+        if (!string.IsNullOrEmpty(userId) || !string.IsNullOrEmpty(userName))
+            return false;
+
+        // Reject non-manual sources (Timer, WebSocket/HTTP DoAction, Stream Deck, Chat, etc.)
+        if (!string.IsNullOrEmpty(GetArgString("commandSource")))
+            return false;
+        if (!string.IsNullOrEmpty(GetArgString("eventSource")))
+            return false;
+
+        string triggerName = GetArgString("triggerName");
+        string triggerCategory = GetArgString("triggerCategory");
+        if (!string.IsNullOrEmpty(triggerName))
+            return string.Equals(triggerName, "Test", StringComparison.OrdinalIgnoreCase);
+        if (!string.IsNullOrEmpty(triggerCategory))
+            return string.Equals(triggerCategory, "Core", StringComparison.OrdinalIgnoreCase);
+
+        // Fallback for unit-test harnesses where trigger metadata is absent and no remote args exist
+        return string.IsNullOrEmpty(GetArgString("rawInput")) && string.IsNullOrEmpty(GetArgString("command"));
+    }
+
     private bool IsCurrentUserBroadcaster()
     {
         // Shared Chat safety (Streamer.bot v1.0+): never treat a guest channel's broadcaster as our broadcaster
         if (IsArgTrue("isFromSharedChatGuest"))
             return false;
 
-        // 1. Explicit boolean flags (YouTube isOwner, custom/test triggers)
-        if (IsArgTrue("isBroadcaster") || IsArgTrue("isOwner") || IsArgTrue("isChannelOwner"))
-            return true;
-
-        // 2. Streamer.bot Twitch/Kick role argument (4 = Broadcaster, 3 = Moderator, 2 = VIP, 1 = Viewer)
-        string role = GetArgString("role");
-        if (role == "4" || string.Equals(role, "broadcaster", StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        // 3. Streamer.bot Command Triggered broadcaster variables (%broadcastUserId%, %broadcastUserName%, %broadcastUser%)
         string userId = GetArgString("userId");
         string userLogin = GetArgString("userName");
         string userDisplay = GetArgString("user");
@@ -873,25 +1058,43 @@ public class CPHInline
         string bcLogin = GetArgString("broadcastUserName");
         string bcDisplay = GetArgString("broadcastUser");
 
+        // 1. Primary: Strict ID comparison (platform-independent, unspoofable by display name)
         if (!string.IsNullOrEmpty(userId) && !string.IsNullOrEmpty(bcId))
             return string.Equals(userId, bcId, StringComparison.OrdinalIgnoreCase);
 
-        if (!string.IsNullOrEmpty(effectiveLogin) && !string.IsNullOrEmpty(bcLogin))
-            return string.Equals(effectiveLogin, bcLogin, StringComparison.OrdinalIgnoreCase);
+        // 2. Twitch API broadcaster check (ID-first, login fallback only on Twitch)
+        if (IsTwitchCommandSource() && IsConnectedTwitchBroadcaster(userId, effectiveLogin, userDisplay))
+            return true;
 
-        if (!string.IsNullOrEmpty(userDisplay) && !string.IsNullOrEmpty(bcDisplay))
-            return string.Equals(userDisplay, bcDisplay, StringComparison.OrdinalIgnoreCase);
+        // 3. Name-based fallback ONLY for Twitch (YouTube display names are NOT unique!)
+        if (IsTwitchCommandSource())
+        {
+            if (!string.IsNullOrEmpty(effectiveLogin) && !string.IsNullOrEmpty(bcLogin))
+                return string.Equals(effectiveLogin, bcLogin, StringComparison.OrdinalIgnoreCase);
 
-        // 4. Fallback: query connected Twitch broadcaster directly via CPH.TwitchGetBroadcaster()
-        return IsConnectedTwitchBroadcaster(userId, effectiveLogin, userDisplay);
+            if (!string.IsNullOrEmpty(userDisplay) && !string.IsNullOrEmpty(bcDisplay))
+                return string.Equals(userDisplay, bcDisplay, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 4. Role/flag fallback ONLY when a verified chat command context is present
+        if (HasVerifiedChatCommandContext())
+        {
+            string role = GetArgString("role");
+            if (role == "4" || string.Equals(role, "broadcaster", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (IsArgTrue("isBroadcaster") || IsArgTrue("isOwner") || IsArgTrue("isChannelOwner") || IsArgTrue("isTwitchBroadcaster"))
+                return true;
+        }
+
+        return false;
     }
 
     protected virtual bool IsConnectedTwitchBroadcaster(string userId, string userLogin, string userDisplay)
     {
         try
         {
-            string source = GetArgString("commandSource").ToLowerInvariant();
-            if (!string.IsNullOrEmpty(source) && source != "twitch")
+            if (!IsTwitchCommandSource())
                 return false;
 
             var bc = CPH.TwitchGetBroadcaster();
@@ -917,7 +1120,7 @@ public class CPHInline
 
     private bool IsCurrentUserMod()
     {
-        if (IsArgTrue("isFromSharedChatGuest"))
+        if (IsArgTrue("isFromSharedChatGuest") || !HasVerifiedChatCommandContext())
             return false;
 
         if (IsArgTrue("isMod") || IsArgTrue("isModerator"))
@@ -943,10 +1146,10 @@ public class CPHInline
 
     private bool HasAdminPermission(out string userName)
     {
-        string userId = GetArgString("userId");
         userName = GetArgString("user");
-        bool isDirectEditorTest = string.IsNullOrEmpty(userId) && string.IsNullOrEmpty(userName);
-        return IsCurrentUserBroadcaster() || IsCurrentUserMod() || isDirectEditorTest;
+        if (string.IsNullOrEmpty(userName))
+            userName = GetArgString("userName");
+        return IsCurrentUserBroadcaster() || IsCurrentUserMod() || IsDirectManualEditorTest();
     }
 
     private void HandleSetupCommand(string usedCommand, string lang)
@@ -966,10 +1169,10 @@ public class CPHInline
 
     private bool HasBroadcasterPermission(out string userName)
     {
-        string userId = GetArgString("userId");
         userName = GetArgString("user");
-        bool isDirectEditorTest = string.IsNullOrEmpty(userId) && string.IsNullOrEmpty(userName);
-        return IsCurrentUserBroadcaster() || isDirectEditorTest;
+        if (string.IsNullOrEmpty(userName))
+            userName = GetArgString("userName");
+        return IsCurrentUserBroadcaster() || IsDirectManualEditorTest();
     }
 
     private void HandleUpdateCommand(string usedCommand, string lang)
@@ -1096,9 +1299,14 @@ public class CPHInline
                 if (htmlUrl == GitHubReleasesFallbackUrl)
                     htmlUrl = GitHubDevBranchUrl;
 
-                string installedSha = GetGlobalStringRaw(VarInstalledDevSha).Trim().ToLowerInvariant();
+                string installedSha = !string.IsNullOrEmpty(BuiltDevSha)
+                    ? BuiltDevSha.Trim().ToLowerInvariant()
+                    : GetGlobalStringRaw(VarInstalledDevSha).Trim().ToLowerInvariant();
+                if (!string.IsNullOrEmpty(BuiltDevSha))
+                    CPH.SetGlobalVar(VarInstalledDevSha, BuiltDevSha.Trim().ToLowerInvariant(), true);
+
                 bool isCurrentlyDev = ScriptVersion.IndexOf("-dev", StringComparison.OrdinalIgnoreCase) >= 0;
-                bool updateAvailable = !isCurrentlyDev || string.IsNullOrEmpty(installedSha) || !string.Equals(installedSha, shortSha, StringComparison.OrdinalIgnoreCase);
+                bool updateAvailable = !isCurrentlyDev || string.IsNullOrEmpty(installedSha) || !installedSha.StartsWith(shortSha, StringComparison.OrdinalIgnoreCase);
 
                 CPH.SetGlobalVar(VarLatestDevSha, shortSha, true);
                 CPH.SetGlobalVar(VarLatestVersion, "dev-" + shortSha, true);
@@ -1106,7 +1314,7 @@ public class CPHInline
 
                 result.Success = true;
                 result.RemoteVersion = ScriptVersion + " (" + shortSha + ")";
-                result.TagOrRef = "dev";
+                result.TagOrRef = fullSha; // Pin to exact commit SHA instead of mutable 'dev' branch
                 result.FolderName = "dev-" + shortSha;
                 result.RemoteSha = shortSha;
                 result.UpdateAvailable = updateAvailable;
@@ -1226,6 +1434,19 @@ public class CPHInline
             return dlResult;
         }
 
+        string fileName = targetFileKind == "update" ? "update.sb" : "import.sb";
+        if (RequireSha256Verification)
+        {
+            string sumsUrl = string.Format(CultureInfo.InvariantCulture, GitHubRawFileUrlTemplate, Uri.EscapeDataString(check.TagOrRef), Sha256SumsFileName);
+            string sumsContent = HttpGetBounded(sumsUrl, "raw.githubusercontent.com", "text/plain", UpdateCheckTimeoutMs, MaxSha256SumsBytes);
+            if (!VerifyPayloadSha256(importContent, fileName, sumsContent, out string shaError))
+            {
+                CPH.LogError($"[Bankheist] SHA-256 verification failed for {fileName} ({SanitizeLogText(check.TagOrRef)}): {SanitizeLogText(shaError)}");
+                dlResult.Message = "SHA-256-Prüfung fehlgeschlagen: " + shaError;
+                return dlResult;
+            }
+        }
+
         EnsurePluginDirectoryAndReadmeLink();
 
         string updatesBaseDir = Path.GetFullPath(GetUpdateOutputDirectory());
@@ -1241,7 +1462,6 @@ public class CPHInline
         }
 
         Directory.CreateDirectory(versionDir);
-        string fileName = targetFileKind == "update" ? "update.sb" : "import.sb";
         string filePath = Path.GetFullPath(Path.Combine(versionDir, fileName));
 
         string expectedPrefix = versionDir.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
@@ -1256,8 +1476,9 @@ public class CPHInline
 
         File.WriteAllText(filePath, importContent, Encoding.ASCII);
 
+        // NOTE: Do NOT set VarInstalledDevSha on download — only track last downloaded SHA until actually imported!
         if (check.Channel == "dev" && !string.IsNullOrEmpty(check.RemoteSha))
-            CPH.SetGlobalVar(VarInstalledDevSha, check.RemoteSha, true);
+            CPH.SetGlobalVar(VarLastDownloadedDevSha, check.RemoteSha, true);
 
         bool copiedToClipboard = TryCopyToClipboard(importContent);
         CPH.LogInfo($"[Bankheist] Downloaded {check.RemoteVersion} ({check.Channel}) {targetFileKind}.sb to '{SanitizeLogText(filePath)}' (clipboard: {copiedToClipboard}).");
@@ -1272,6 +1493,61 @@ public class CPHInline
         return dlResult;
     }
 
+    private bool VerifyPayloadSha256(string payloadText, string expectedFileName, string sha256SumsContent, out string error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(sha256SumsContent))
+        {
+            error = "SHA256SUMS fehlt oder konnte nicht geladen werden.";
+            return false;
+        }
+
+        string expectedHash = null;
+        string[] lines = sha256SumsContent.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim();
+            if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal))
+                continue;
+
+            int sep = line.IndexOfAny(new char[] { ' ', '\t' });
+            if (sep <= 0)
+                continue;
+
+            string hashPart = line.Substring(0, sep).Trim().ToLowerInvariant();
+            string namePart = line.Substring(sep).Trim().TrimStart('*');
+            if (string.Equals(Path.GetFileName(namePart), expectedFileName, StringComparison.OrdinalIgnoreCase) &&
+                hashPart.Length == 64)
+            {
+                expectedHash = hashPart;
+                break;
+            }
+        }
+
+        if (string.IsNullOrEmpty(expectedHash))
+        {
+            error = "Kein SHA-256-Eintrag für '" + expectedFileName + "' in SHA256SUMS gefunden.";
+            return false;
+        }
+
+        using (var sha = SHA256.Create())
+        {
+            byte[] bytes = new UTF8Encoding(false).GetBytes(payloadText ?? "");
+            byte[] hash = sha.ComputeHash(bytes);
+            var sb = new StringBuilder(64);
+            for (int i = 0; i < hash.Length; i++)
+                sb.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+            string actualHash = sb.ToString();
+
+            if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+            {
+                error = "Hash-Abweichung für '" + expectedFileName + "' (erwartet: " + expectedHash.Substring(0, 12) + "..., erhalten: " + actualHash.Substring(0, 12) + "...).";
+                return false;
+            }
+        }
+        return true;
+    }
+
     private void HandleGetUpdateCommand(string usedCommand, string lang, bool forceDownload, bool fullImport = false, string channelOverride = "")
     {
         if (!HasBroadcasterPermission(out string userName))
@@ -1283,6 +1559,13 @@ public class CPHInline
                     .Replace("%command%", usedCommand));
             return;
         }
+
+        if (IsManualUpdateRateLimited())
+        {
+            CPH.LogInfo("[Bankheist] Manual update download throttled (cooldown active).");
+            return;
+        }
+        CPH.SetGlobalVar(VarLastManualUpdateIso, GetUtcNow().ToString("o", CultureInfo.InvariantCulture), true);
 
         string effectiveChannel = string.IsNullOrWhiteSpace(channelOverride)
             ? GetActiveUpdateChannel()
@@ -1464,12 +1747,81 @@ public class CPHInline
         return Path.Combine(GetDataDirectory(), StreamElementsJwtFileName);
     }
 
+    protected virtual string GetAudioAssetsDirectory()
+    {
+        return Path.Combine(Path.Combine(GetDataDirectory(), PluginAssetsFolderName), PluginAudioFolderName);
+    }
+
+    private string ResolveAudioFilePath(string rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+            return "";
+
+        string trimmed = rawPath.Trim().Trim('"');
+        if (Path.IsPathRooted(trimmed))
+            return trimmed;
+
+        string normalizedRel = trimmed.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
+        if (normalizedRel.StartsWith("." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            normalizedRel = normalizedRel.Substring(2);
+
+        string inPluginRoot = Path.Combine(GetPluginRootDirectory(), normalizedRel);
+        if (File.Exists(inPluginRoot))
+            return inPluginRoot;
+
+        string fileOnly = Path.GetFileName(normalizedRel);
+        if (!string.IsNullOrWhiteSpace(fileOnly))
+        {
+            string inAudioDir = Path.Combine(GetAudioAssetsDirectory(), fileOnly);
+            if (File.Exists(inAudioDir))
+                return inAudioDir;
+            return inAudioDir;
+        }
+
+        return inPluginRoot;
+    }
+
+    private string NormalizeAudioSettingPath(string rawPath, string canonicalFileName)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+            return "";
+
+        string trimmed = rawPath.Trim().Trim('"');
+        try
+        {
+            string audioDir = GetAudioAssetsDirectory();
+            if (Path.IsPathRooted(trimmed))
+            {
+                string srcFull = Path.GetFullPath(trimmed);
+                string audioDirFull = Path.GetFullPath(audioDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                if (srcFull.StartsWith(audioDirFull, StringComparison.OrdinalIgnoreCase))
+                    return RelativeAudioPrefix + Path.GetFileName(srcFull);
+
+                string ext = Path.GetExtension(srcFull);
+                string targetName = !string.IsNullOrWhiteSpace(canonicalFileName)
+                    ? (Path.GetFileNameWithoutExtension(canonicalFileName) + (string.IsNullOrEmpty(ext) ? ".mp3" : ext.ToLowerInvariant()))
+                    : Path.GetFileName(srcFull);
+                if (File.Exists(srcFull))
+                {
+                    Directory.CreateDirectory(audioDir);
+                    File.Copy(srcFull, Path.Combine(audioDir, targetName), true);
+                }
+                return RelativeAudioPrefix + targetName;
+            }
+        }
+        catch { }
+
+        string fileName = Path.GetFileName(trimmed.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar));
+        return string.IsNullOrWhiteSpace(fileName) ? "" : (RelativeAudioPrefix + fileName);
+    }
+
     private void EnsurePluginDirectoryAndReadmeLink()
     {
         try
         {
             string pluginRoot = Path.GetFullPath(GetPluginRootDirectory());
             Directory.CreateDirectory(pluginRoot);
+            Directory.CreateDirectory(GetAudioAssetsDirectory());
 
             string lnkPath = Path.Combine(pluginRoot, PluginReadmeLinkFileName);
             if (File.Exists(lnkPath))
@@ -1501,35 +1853,30 @@ public class CPHInline
                 return false;
 
             string lnkPath = Path.Combine(pluginRoot, PluginReadmeLinkFileName);
-            string systemDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
-            if (string.IsNullOrEmpty(systemDir))
+            string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            if (string.IsNullOrEmpty(windowsDir))
                 return false;
 
-            string psPath = Path.Combine(Path.Combine(Path.Combine(systemDir, "WindowsPowerShell"), "v1.0"), "powershell.exe");
-            if (!File.Exists(psPath))
+            // Use WScript.Shell via COM reflection (no powershell.exe process spawn / no AV/EDR false positives)
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType == null)
                 return false;
 
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = psPath,
-                Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$w = New-Object -ComObject WScript.Shell; $s = $w.CreateShortcut($env:SBOT_LNK_PATH); $s.TargetPath = Join-Path $env:SystemRoot 'explorer.exe'; $s.Arguments = $env:SBOT_LNK_URL; $s.Description = $env:SBOT_LNK_URL; $s.Save()\"",
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            startInfo.EnvironmentVariables["SBOT_LNK_PATH"] = lnkPath;
-            startInfo.EnvironmentVariables["SBOT_LNK_URL"] = repoUrl;
+            object shell = Activator.CreateInstance(shellType);
+            if (shell == null)
+                return false;
 
-            using (var process = Process.Start(startInfo))
-            {
-                if (process == null)
-                    return false;
-                if (!process.WaitForExit(3000))
-                {
-                    try { process.Kill(); } catch { }
-                    return false;
-                }
-                return process.ExitCode == 0 && File.Exists(lnkPath);
-            }
+            object shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+            if (shortcut == null)
+                return false;
+
+            Type scType = shortcut.GetType();
+            scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { Path.Combine(windowsDir, "explorer.exe") });
+            scType.InvokeMember("Arguments", BindingFlags.SetProperty, null, shortcut, new object[] { repoUrl });
+            scType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { repoUrl });
+            scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
+
+            return File.Exists(lnkPath);
         }
         catch
         {
@@ -1539,27 +1886,11 @@ public class CPHInline
 
     protected virtual string GetOptionalGitHubToken()
     {
-        // Export-safe private repo support: read optional Fine-Grained PAT ONLY from local file or env var,
+        // Export-safe private repo support: read optional Fine-Grained PAT ONLY from local file (DPAPI or plaintext) or env var,
         // never from Streamer.bot arguments or global variables.
-        try
-        {
-            string dataDir = GetDataDirectory();
-            if (!string.IsNullOrEmpty(dataDir))
-            {
-                string tokenPath = Path.Combine(dataDir, GitHubTokenFileName);
-                if (File.Exists(tokenPath))
-                {
-                    string fileToken = File.ReadAllText(tokenPath, Encoding.UTF8);
-                    string cleaned = StripControlChars(fileToken).Trim();
-                    if (!string.IsNullOrEmpty(cleaned))
-                        return cleaned;
-                }
-            }
-        }
-        catch
-        {
-            // Ignore local token file errors and continue unauthenticated
-        }
+        string fileToken = ReadSecretFile(GitHubTokenFileName);
+        if (!string.IsNullOrEmpty(fileToken))
+            return fileToken;
 
         try
         {
@@ -1629,9 +1960,9 @@ public class CPHInline
     {
         try
         {
-            if (!Uri.TryCreate(url, UriKind.Absolute, out Uri parsedUri) ||
-                !string.Equals(parsedUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(parsedUri.Host, expectedHost, StringComparison.OrdinalIgnoreCase))
+            if (!Uri.TryCreate(url, UriKind.Absolute, out Uri currentUri) ||
+                !string.Equals(currentUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(currentUri.Host, expectedHost, StringComparison.OrdinalIgnoreCase))
             {
                 CPH.LogError($"[Bankheist] Blocked unexpected URL/host: '{SanitizeLogText(url)}'");
                 return null;
@@ -1646,40 +1977,65 @@ public class CPHInline
                 // Ignore if OS/runtime restricts manual TLS configuration
             }
 
-            var request = (HttpWebRequest)WebRequest.Create(parsedUri);
-            request.Method = "GET";
-            if (!string.IsNullOrEmpty(acceptHeader))
-                request.Accept = acceptHeader;
-            request.UserAgent = "Streamer.bot-" + GitHubRepoName + "/" + ScriptVersion;
-            request.Timeout = timeoutMs;
-            request.ReadWriteTimeout = timeoutMs;
-
-            // Attach optional private-repo Bearer token ONLY for whitelisted GitHub hosts
-            if (string.Equals(parsedUri.Host, "api.github.com", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(parsedUri.Host, "raw.githubusercontent.com", StringComparison.OrdinalIgnoreCase))
+            const int maxRedirects = 3;
+            for (int hop = 0; hop <= maxRedirects; hop++)
             {
-                string token = GetOptionalGitHubToken();
-                if (!string.IsNullOrEmpty(token))
-                    request.Headers["Authorization"] = "Bearer " + token;
-            }
+                var request = (HttpWebRequest)WebRequest.Create(currentUri);
+                request.Method = "GET";
+                request.AllowAutoRedirect = false; // Validate redirect targets BEFORE sending any request/headers
+                if (!string.IsNullOrEmpty(acceptHeader))
+                    request.Accept = acceptHeader;
+                request.UserAgent = "Streamer.bot-" + GitHubRepoName + "/" + ScriptVersion;
+                request.Timeout = timeoutMs;
+                request.ReadWriteTimeout = timeoutMs;
 
-            using (var response = (HttpWebResponse)request.GetResponse())
-            {
-                Uri finalUri = response.ResponseUri;
-                if (finalUri == null ||
-                    !string.Equals(finalUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
-                    (!string.Equals(finalUri.Host, expectedHost, StringComparison.OrdinalIgnoreCase) &&
-                     !finalUri.Host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase)))
+                // Attach optional private-repo Bearer token ONLY on the initial trusted GitHub host (never leak on redirects)
+                if (hop == 0 &&
+                    (string.Equals(currentUri.Host, "api.github.com", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(currentUri.Host, "raw.githubusercontent.com", StringComparison.OrdinalIgnoreCase)))
                 {
-                    CPH.LogError("[Bankheist] Blocked unexpected HTTP redirect target.");
-                    return null;
+                    string token = GetOptionalGitHubToken();
+                    if (!string.IsNullOrEmpty(token))
+                        request.Headers["Authorization"] = "Bearer " + token;
                 }
 
-                using (var responseStream = response.GetResponseStream())
+                using (var response = (HttpWebResponse)request.GetResponse())
                 {
-                    return responseStream == null ? "" : ReadStreamBoundedUtf8(responseStream, maxBytes);
+                    int statusCode = (int)response.StatusCode;
+                    if (statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308)
+                    {
+                        if (hop >= maxRedirects)
+                        {
+                            CPH.LogError("[Bankheist] Blocked HTTP request: too many redirects.");
+                            return null;
+                        }
+
+                        string location = response.Headers["Location"];
+                        if (string.IsNullOrWhiteSpace(location) || !Uri.TryCreate(currentUri, location, out Uri nextUri))
+                        {
+                            CPH.LogError("[Bankheist] Blocked invalid HTTP redirect Location header.");
+                            return null;
+                        }
+
+                        if (!string.Equals(nextUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                            (!string.Equals(nextUri.Host, expectedHost, StringComparison.OrdinalIgnoreCase) &&
+                             !nextUri.Host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            CPH.LogError($"[Bankheist] Blocked unexpected HTTP redirect target: '{SanitizeLogText(nextUri.Host)}'.");
+                            return null;
+                        }
+
+                        currentUri = nextUri;
+                        continue;
+                    }
+
+                    using (var responseStream = response.GetResponseStream())
+                    {
+                        return responseStream == null ? "" : ReadStreamBoundedUtf8(responseStream, maxBytes);
+                    }
                 }
             }
+            return null;
         }
         catch (Exception ex)
         {
@@ -1786,11 +2142,12 @@ public class CPHInline
     private string ValidateReleaseUrl(string rawUrl)
     {
         if (!string.IsNullOrEmpty(rawUrl) &&
-            rawUrl.StartsWith(GitHubReleaseUrlPrefix, StringComparison.OrdinalIgnoreCase) &&
+            rawUrl.IndexOf("..", StringComparison.Ordinal) < 0 &&
             Uri.TryCreate(rawUrl, UriKind.Absolute, out Uri uri) &&
-            string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+            uri.AbsoluteUri.StartsWith(GitHubReleaseUrlPrefix, StringComparison.OrdinalIgnoreCase))
         {
-            return rawUrl;
+            return uri.AbsoluteUri;
         }
         return GitHubReleasesFallbackUrl;
     }
@@ -2042,6 +2399,8 @@ public class CPHInline
         SyncOptionalIntArg("heistMinParticipants");
         SyncOptionalDoubleArg("heistWinMultiplier");
         SyncOptionalIntArg("heistJoinTime");
+        SyncOptionalIntArg("heistHeistDuration");
+        SyncOptionalIntArg("heistGetawayDuration");
         SyncOptionalIntArg("heistCooldown");
         SyncOptionalStringArg("heistJoinTimerId");
         SyncOptionalStringArg("heistCooldownTimerId");
@@ -2049,6 +2408,19 @@ public class CPHInline
         SyncOptionalIntArg("heistChanceMod");
         SyncOptionalIntArg("heistChanceVip");
         SyncOptionalIntArg("heistChanceUser");
+        SyncOptionalDoubleArg("heistSurvivalBonusPerStep");
+        SyncOptionalIntArg("heistSurvivalBonusStepPlayers");
+        SyncOptionalStringArg("heistSoundsEnabled");
+        SyncOptionalIntArg("heistSoundSfxVolume");
+        SyncOptionalIntArg("heistSoundBgmVolume");
+        SyncOptionalStringArg("heistSoundStart");
+        SyncOptionalStringArg("heistSoundAbort");
+        SyncOptionalStringArg("heistSoundSuccess");
+        SyncOptionalStringArg("heistSoundPartial");
+        SyncOptionalStringArg("heistSoundFailed");
+        SyncOptionalStringArg("heistSoundBgmWaiting");
+        SyncOptionalStringArg("heistSoundBgmHeist");
+        SyncOptionalStringArg("heistSoundBgmGetaway");
         SyncOptionalStringArg("heistStreamElementsChannelId");
         SyncOptionalStringArg("heistStreamElementsJwt");
         SyncOptionalIntArg("heistPointsApiTimeoutMs");
@@ -2235,11 +2607,43 @@ public class CPHInline
         return value;
     }
 
+    private double ClampSurvivalBonus(double value)
+    {
+        if (double.IsNaN(value) || double.IsInfinity(value) || value < 0.0)
+            return 0.0;
+        if (value > 1.0)
+            return 1.0;
+        return Math.Round(value, 2, MidpointRounding.AwayFromZero);
+    }
+
+    private double CalculateCrewSurvivalBonus(int participantCount, double bonusPerStep, int stepPlayers)
+    {
+        int additionalPlayers = Math.Max(0, participantCount - 1);
+        int safeStep = Math.Max(1, stepPlayers);
+        int steps = additionalPlayers / safeStep;
+        return Math.Round(steps * ClampSurvivalBonus(bonusPerStep), 2, MidpointRounding.AwayFromZero);
+    }
+
+    private double CalculateEffectiveSurvivalChance(int baseChance, int participantCount, double bonusPerStep, int stepPlayers)
+    {
+        double bonus = CalculateCrewSurvivalBonus(participantCount, bonusPerStep, stepPlayers);
+        double effective = ClampPercentage(baseChance) + bonus;
+        return effective > 100.0 ? 100.0 : effective;
+    }
+
     private int NextRandomPercent()
     {
         lock (RngLock)
         {
             return Rng.Next(1, 101);
+        }
+    }
+
+    private double NextRandomPercentDouble()
+    {
+        lock (RngLock)
+        {
+            return Rng.NextDouble() * 100.0;
         }
     }
 
@@ -2273,6 +2677,356 @@ public class CPHInline
         }
 
         return false;
+    }
+
+    // =========================================================================
+    // AUDIO ENGINE (DEDICATED STA WPF MEDIAPLAYER FOR SFX & BGM LOOPS)
+    // =========================================================================
+    private static readonly object AudioLock = new object();
+    private static Thread AudioThread;
+    private static Dispatcher AudioDispatcher;
+    private static MediaPlayer SfxPlayer;
+    private static MediaPlayer BgmPlayer;
+    private static MediaPlayer PreviewPlayer;
+    private static bool BgmLoopActive;
+    private static bool PreviewLoopActive;
+
+    public void Dispose()
+    {
+        try
+        {
+            ShutdownAudioEngine();
+        }
+        catch { }
+    }
+
+    private bool WaitPhaseInterruptible(int durationSeconds)
+    {
+        if (durationSeconds <= 0)
+            return !HeistAbortRequested;
+
+        DateTime endUtc = GetUtcNow().AddSeconds(durationSeconds);
+        while (GetUtcNow() < endUtc)
+        {
+            if (HeistAbortRequested)
+                return false;
+            Thread.Sleep(200);
+        }
+        return !HeistAbortRequested;
+    }
+
+    private Dispatcher EnsureAudioDispatcher()
+    {
+        lock (AudioLock)
+        {
+            if (AudioDispatcher != null && !AudioDispatcher.HasShutdownStarted && !AudioDispatcher.HasShutdownFinished && AudioThread != null && AudioThread.IsAlive)
+                return AudioDispatcher;
+
+            var ready = new ManualResetEventSlim(false);
+            Dispatcher createdDispatcher = null;
+            var t = new Thread(delegate()
+            {
+                try
+                {
+                    createdDispatcher = Dispatcher.CurrentDispatcher;
+                    SfxPlayer = new MediaPlayer();
+                    BgmPlayer = new MediaPlayer();
+                    PreviewPlayer = new MediaPlayer();
+
+                    BgmPlayer.MediaEnded += delegate
+                    {
+                        try
+                        {
+                            if (BgmLoopActive && BgmPlayer != null)
+                            {
+                                BgmPlayer.Position = TimeSpan.Zero;
+                                BgmPlayer.Play();
+                            }
+                        }
+                        catch { }
+                    };
+
+                    PreviewPlayer.MediaEnded += delegate
+                    {
+                        try
+                        {
+                            if (PreviewLoopActive && PreviewPlayer != null)
+                            {
+                                PreviewPlayer.Position = TimeSpan.Zero;
+                                PreviewPlayer.Play();
+                            }
+                        }
+                        catch { }
+                    };
+                }
+                catch { }
+                finally
+                {
+                    ready.Set();
+                }
+
+                if (createdDispatcher != null)
+                {
+                    try { Dispatcher.Run(); }
+                    catch { }
+                }
+            });
+
+            t.IsBackground = true;
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+            ready.Wait(3000);
+            AudioThread = t;
+            AudioDispatcher = createdDispatcher;
+            return AudioDispatcher;
+        }
+    }
+
+    private void ShutdownAudioEngine()
+    {
+        Dispatcher disp;
+        lock (AudioLock)
+        {
+            disp = AudioDispatcher;
+            AudioDispatcher = null;
+            AudioThread = null;
+        }
+
+        if (disp != null && !disp.HasShutdownStarted)
+        {
+            try
+            {
+                disp.BeginInvoke(new Action(delegate
+                {
+                    try { BgmLoopActive = false; if (BgmPlayer != null) { BgmPlayer.Stop(); BgmPlayer.Close(); } } catch { }
+                    try { if (SfxPlayer != null) { SfxPlayer.Stop(); SfxPlayer.Close(); } } catch { }
+                    try { PreviewLoopActive = false; if (PreviewPlayer != null) { PreviewPlayer.Stop(); PreviewPlayer.Close(); } } catch { }
+                    Dispatcher.CurrentDispatcher.InvokeShutdown();
+                }));
+            }
+            catch { }
+        }
+    }
+
+    private bool TryBuildAudioUri(string filePath, out Uri uri)
+    {
+        uri = null;
+        if (string.IsNullOrWhiteSpace(filePath))
+            return false;
+
+        string resolved = ResolveAudioFilePath(filePath);
+        if (string.IsNullOrWhiteSpace(resolved) || !File.Exists(resolved))
+            return false;
+
+        try
+        {
+            uri = new Uri(Path.GetFullPath(resolved), UriKind.Absolute);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void PlayConfiguredSfx(string settingKey)
+    {
+        try
+        {
+            if (!IsConfigBoolTrue("heistSoundsEnabled", true))
+                return;
+
+            string path = GetOptionalConfigString(settingKey);
+            if (string.IsNullOrWhiteSpace(path))
+                return;
+
+            int vol = ClampPercentage(GetConfigInt("heistSoundSfxVolume", 80));
+            PlaySfxFile(path, vol);
+        }
+        catch (Exception ex)
+        {
+            CPH.LogWarn($"[Bankheist] SFX playback warning ({settingKey}): {SanitizeLogText(ex.Message)}");
+        }
+    }
+
+    private void PlayConfiguredBgm(string settingKey)
+    {
+        try
+        {
+            if (!IsConfigBoolTrue("heistSoundsEnabled", true))
+            {
+                StopBgmAudio();
+                return;
+            }
+
+            string path = GetOptionalConfigString(settingKey);
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                StopBgmAudio();
+                return;
+            }
+
+            int vol = ClampPercentage(GetConfigInt("heistSoundBgmVolume", 40));
+            PlayBgmFile(path, vol);
+        }
+        catch (Exception ex)
+        {
+            CPH.LogWarn($"[Bankheist] BGM playback warning ({settingKey}): {SanitizeLogText(ex.Message)}");
+        }
+    }
+
+    private void PlaySfxFile(string filePath, int volumePercent)
+    {
+        if (!TryBuildAudioUri(filePath, out Uri uri))
+        {
+            if (!string.IsNullOrWhiteSpace(filePath))
+                CPH.LogWarn($"[Bankheist] Sound file not found: {SanitizeLogText(filePath)}");
+            return;
+        }
+
+        Dispatcher disp = EnsureAudioDispatcher();
+        if (disp == null)
+            return;
+
+        double vol = ClampPercentage(volumePercent) / 100.0;
+        disp.BeginInvoke(new Action(delegate
+        {
+            try
+            {
+                if (SfxPlayer == null) SfxPlayer = new MediaPlayer();
+                SfxPlayer.Stop();
+                SfxPlayer.Close();
+                SfxPlayer.Open(uri);
+                SfxPlayer.Volume = vol;
+                SfxPlayer.Play();
+            }
+            catch (Exception ex)
+            {
+                CPH.LogWarn($"[Bankheist] Failed to play SFX: {SanitizeLogText(ex.Message)}");
+            }
+        }));
+    }
+
+    private void PlayBgmFile(string filePath, int volumePercent)
+    {
+        if (!TryBuildAudioUri(filePath, out Uri uri))
+        {
+            if (!string.IsNullOrWhiteSpace(filePath))
+                CPH.LogWarn($"[Bankheist] BGM file not found: {SanitizeLogText(filePath)}");
+            StopBgmAudio();
+            return;
+        }
+
+        Dispatcher disp = EnsureAudioDispatcher();
+        if (disp == null)
+            return;
+
+        double vol = ClampPercentage(volumePercent) / 100.0;
+        disp.BeginInvoke(new Action(delegate
+        {
+            try
+            {
+                if (BgmPlayer == null) BgmPlayer = new MediaPlayer();
+                BgmLoopActive = false;
+                BgmPlayer.Stop();
+                BgmPlayer.Close();
+                BgmPlayer.Open(uri);
+                BgmPlayer.Volume = vol;
+                BgmLoopActive = true;
+                BgmPlayer.Play();
+            }
+            catch (Exception ex)
+            {
+                BgmLoopActive = false;
+                CPH.LogWarn($"[Bankheist] Failed to play BGM: {SanitizeLogText(ex.Message)}");
+            }
+        }));
+    }
+
+    private void StopBgmAudio()
+    {
+        Dispatcher disp;
+        lock (AudioLock) { disp = AudioDispatcher; }
+        if (disp == null || disp.HasShutdownStarted)
+            return;
+
+        disp.BeginInvoke(new Action(delegate
+        {
+            try
+            {
+                BgmLoopActive = false;
+                if (BgmPlayer != null)
+                {
+                    BgmPlayer.Stop();
+                    BgmPlayer.Close();
+                }
+            }
+            catch { }
+        }));
+    }
+
+    private void PreviewAudioFile(string filePath, int volumePercent, bool loop)
+    {
+        if (!TryBuildAudioUri(filePath, out Uri uri))
+            return;
+
+        Dispatcher disp = EnsureAudioDispatcher();
+        if (disp == null)
+            return;
+
+        double vol = ClampPercentage(volumePercent) / 100.0;
+        disp.BeginInvoke(new Action(delegate
+        {
+            try
+            {
+                if (PreviewPlayer == null) PreviewPlayer = new MediaPlayer();
+                PreviewLoopActive = false;
+                PreviewPlayer.Stop();
+                PreviewPlayer.Close();
+                PreviewPlayer.Open(uri);
+                PreviewPlayer.Volume = vol;
+                PreviewLoopActive = loop;
+                PreviewPlayer.Play();
+            }
+            catch { }
+        }));
+    }
+
+    private void StopPreviewAudio()
+    {
+        Dispatcher disp;
+        lock (AudioLock) { disp = AudioDispatcher; }
+        if (disp == null || disp.HasShutdownStarted)
+            return;
+
+        disp.BeginInvoke(new Action(delegate
+        {
+            try
+            {
+                PreviewLoopActive = false;
+                if (PreviewPlayer != null)
+                {
+                    PreviewPlayer.Stop();
+                    PreviewPlayer.Close();
+                }
+            }
+            catch { }
+        }));
+    }
+
+    private void StopAllAudio()
+    {
+        Dispatcher disp;
+        lock (AudioLock) { disp = AudioDispatcher; }
+        if (disp == null || disp.HasShutdownStarted)
+            return;
+
+        disp.BeginInvoke(new Action(delegate
+        {
+            try { BgmLoopActive = false; if (BgmPlayer != null) { BgmPlayer.Stop(); BgmPlayer.Close(); } } catch { }
+            try { if (SfxPlayer != null) { SfxPlayer.Stop(); SfxPlayer.Close(); } } catch { }
+            try { PreviewLoopActive = false; if (PreviewPlayer != null) { PreviewPlayer.Stop(); PreviewPlayer.Close(); } } catch { }
+        }));
     }
 
     // =========================================================================
@@ -2835,6 +3589,8 @@ public class CPHInline
                 return "❌ Der Raubzug wurde abgebrochen. Es wurden mindestens %minPlayers% Teilnehmer benötigt.";
             case "heistMsgProgress":
                 return "💰 Die Crew ist in die Bank eingedrungen! Die Alarmanlage schlägt an...";
+            case "heistMsgGetaway":
+                return "🚓 Die Beute ist im Sack! Die Crew tritt die Flucht vor der Polizei an...";
             case "heistMsgSuccess":
                 return "🏆 DER RAUB WAR ERFOLGREICH! Entkommen: %survivors%. Gefasst: %caught%. Gesamtbeute: %payout% %pointsWord%!";
             case "heistMsgPartial":
@@ -2906,6 +3662,8 @@ public class CPHInline
                 return "❌ The heist was cancelled. At least %minPlayers% participant(s) were required.";
             case "heistMsgProgress":
                 return "💰 The crew has entered the bank! The alarm is going off...";
+            case "heistMsgGetaway":
+                return "🚓 The loot is bagged! The crew is making their getaway from the police...";
             case "heistMsgSuccess":
                 return "🏆 THE HEIST WAS SUCCESSFUL! Escaped: %survivors%. Caught: %caught%. Total loot: %payout% %pointsWord%!";
             case "heistMsgPartial":
@@ -2977,6 +3735,8 @@ public class CPHInline
                 return "❌ El atraco fue cancelado. Se necesitaban al menos %minPlayers% participante(s).";
             case "heistMsgProgress":
                 return "💰 ¡La banda entró al banco! La alarma está sonando...";
+            case "heistMsgGetaway":
+                return "🚓 ¡El botín está asegurado! ¡La banda huye de la policía...";
             case "heistMsgSuccess":
                 return "🏆 ¡EL ATRACO FUE UN ÉXITO! Escaparon: %survivors%. Capturados: %caught%. Botín total: %payout% %pointsWord%.";
             case "heistMsgPartial":
@@ -3048,6 +3808,8 @@ public class CPHInline
                 return "❌ Le braquage a été annulé. Il fallait au moins %minPlayers% participant(s).";
             case "heistMsgProgress":
                 return "💰 L'équipe est entrée dans la banque ! L'alarme se déclenche...";
+            case "heistMsgGetaway":
+                return "🚓 Le butin est dans le sac ! L'équipe prend la fuite devant la police...";
             case "heistMsgSuccess":
                 return "🏆 LE BRAQUAGE EST UNE RÉUSSITE ! Évadés : %survivors%. Arrêtés : %caught%. Butin total : %payout% %pointsWord% !";
             case "heistMsgPartial":
@@ -3119,6 +3881,8 @@ public class CPHInline
                 return "❌ O assalto foi cancelado. Eram necessários pelo menos %minPlayers% participante(s).";
             case "heistMsgProgress":
                 return "💰 A equipe entrou no banco! O alarme disparou...";
+            case "heistMsgGetaway":
+                return "🚓 O dinheiro está na mala! A equipe está fugindo da polícia...";
             case "heistMsgSuccess":
                 return "🏆 O ASSALTO FOI UM SUCESSO! Escaparam: %survivors%. Presos: %caught%. Saque total: %payout% %pointsWord%!";
             case "heistMsgPartial":
@@ -3190,6 +3954,8 @@ public class CPHInline
                 return "❌ Soygun iptal edildi. En az %minPlayers% katılımcı gerekiyordu.";
             case "heistMsgProgress":
                 return "💰 Ekip bankaya girdi! Alarm çalmaya başladı...";
+            case "heistMsgGetaway":
+                return "🚓 Ganimet çantada! Ekip polisten kaçmaya başladı...";
             case "heistMsgSuccess":
                 return "🏆 SOYGUN BAŞARILI! Kaçanlar: %survivors%. Yakalananlar: %caught%. Toplam ganimet: %payout% %pointsWord%!";
             case "heistMsgPartial":
@@ -3261,6 +4027,8 @@ public class CPHInline
                 return "❌ De overval is geannuleerd. Er waren minimaal %minPlayers% deelnemer(s) nodig.";
             case "heistMsgProgress":
                 return "💰 De crew is de bank binnen! Het alarm gaat af...";
+            case "heistMsgGetaway":
+                return "🚓 De buit is binnen! De crew slaat op de vlucht voor de politie...";
             case "heistMsgSuccess":
                 return "🏆 DE OVERVAL IS GELUKT! Ontsnapt: %survivors%. Gepakt: %caught%. Totale buit: %payout% %pointsWord%!";
             case "heistMsgPartial":
@@ -3332,6 +4100,8 @@ public class CPHInline
                 return "❌ Napad został anulowany. Wymagano co najmniej %minPlayers% uczestnika/uczestników.";
             case "heistMsgProgress":
                 return "💰 Ekipa weszła do banku! Alarm się włączył...";
+            case "heistMsgGetaway":
+                return "🚓 Łup jest w torbie! Ekipa ucieka przed policją...";
             case "heistMsgSuccess":
                 return "🏆 NAPAD SIĘ UDAŁ! Uciekli: %survivors%. Złapani: %caught%. Łączny łup: %payout% %pointsWordGenitive%!";
             case "heistMsgPartial":
@@ -3692,11 +4462,26 @@ public class CPHInline
             case "heistMinParticipants": value = Math.Max(1, s.MinParticipants).ToString(CultureInfo.InvariantCulture); return true;
             case "heistWinMultiplier": value = (s.WinMultiplier > 0 ? s.WinMultiplier : 1.8).ToString(CultureInfo.InvariantCulture); return true;
             case "heistJoinTime": value = Math.Max(1, s.JoinTime).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistHeistDuration": value = Math.Max(0, s.HeistDuration).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistGetawayDuration": value = Math.Max(0, s.GetawayDuration).ToString(CultureInfo.InvariantCulture); return true;
             case "heistCooldown": value = Math.Max(0, s.Cooldown).ToString(CultureInfo.InvariantCulture); return true;
             case "heistChanceBroadcaster": value = ClampPercentage(s.ChanceBroadcaster).ToString(CultureInfo.InvariantCulture); return true;
             case "heistChanceMod": value = ClampPercentage(s.ChanceMod).ToString(CultureInfo.InvariantCulture); return true;
             case "heistChanceVip": value = ClampPercentage(s.ChanceVip).ToString(CultureInfo.InvariantCulture); return true;
             case "heistChanceUser": value = ClampPercentage(s.ChanceUser).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistSurvivalBonusPerStep": value = ClampSurvivalBonus(s.SurvivalBonusPerStep).ToString("0.##", CultureInfo.InvariantCulture); return true;
+            case "heistSurvivalBonusStepPlayers": value = Math.Max(1, s.SurvivalBonusStepPlayers).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistSoundsEnabled": value = s.SoundsEnabled ? "true" : "false"; return true;
+            case "heistSoundSfxVolume": value = ClampPercentage(s.SoundSfxVolume).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistSoundBgmVolume": value = ClampPercentage(s.SoundBgmVolume).ToString(CultureInfo.InvariantCulture); return true;
+            case "heistSoundStart": value = (s.SoundStart ?? "").Trim(); return true;
+            case "heistSoundAbort": value = (s.SoundAbort ?? "").Trim(); return true;
+            case "heistSoundSuccess": value = (s.SoundSuccess ?? "").Trim(); return true;
+            case "heistSoundPartial": value = (s.SoundPartial ?? "").Trim(); return true;
+            case "heistSoundFailed": value = (s.SoundFailed ?? "").Trim(); return true;
+            case "heistSoundBgmWaiting": value = (s.SoundBgmWaiting ?? "").Trim(); return true;
+            case "heistSoundBgmHeist": value = (s.SoundBgmHeist ?? "").Trim(); return true;
+            case "heistSoundBgmGetaway": value = (s.SoundBgmGetaway ?? "").Trim(); return true;
             case "heistJoinTimerId": value = (s.JoinTimerId ?? "").Trim(); return true;
             case "heistCooldownTimerId": value = (s.CooldownTimerId ?? "").Trim(); return true;
             case "heistDebugApiErrors": value = s.DebugApiErrors ? "true" : "false"; return true;
@@ -3772,12 +4557,27 @@ public class CPHInline
         s.MinParticipants = Math.Max(1, s.MinParticipants);
         s.WinMultiplier = s.WinMultiplier > 0 ? s.WinMultiplier : def.WinMultiplier;
         s.JoinTime = Math.Max(1, s.JoinTime);
+        s.HeistDuration = Math.Max(0, s.HeistDuration);
+        s.GetawayDuration = Math.Max(0, s.GetawayDuration);
         s.Cooldown = Math.Max(0, s.Cooldown);
 
         s.ChanceBroadcaster = ClampPercentage(s.ChanceBroadcaster);
         s.ChanceMod = ClampPercentage(s.ChanceMod);
         s.ChanceVip = ClampPercentage(s.ChanceVip);
         s.ChanceUser = ClampPercentage(s.ChanceUser);
+        s.SurvivalBonusPerStep = ClampSurvivalBonus(s.SurvivalBonusPerStep);
+        s.SurvivalBonusStepPlayers = s.SurvivalBonusStepPlayers < 1 ? def.SurvivalBonusStepPlayers : s.SurvivalBonusStepPlayers;
+
+        s.SoundSfxVolume = ClampPercentage(s.SoundSfxVolume);
+        s.SoundBgmVolume = ClampPercentage(s.SoundBgmVolume);
+        s.SoundStart = NormalizeAudioSettingPath(s.SoundStart, DefaultSoundStartFile);
+        s.SoundAbort = NormalizeAudioSettingPath(s.SoundAbort, DefaultSoundAbortFile);
+        s.SoundSuccess = NormalizeAudioSettingPath(s.SoundSuccess, DefaultSoundSuccessFile);
+        s.SoundPartial = NormalizeAudioSettingPath(s.SoundPartial, DefaultSoundPartialFile);
+        s.SoundFailed = NormalizeAudioSettingPath(s.SoundFailed, DefaultSoundFailedFile);
+        s.SoundBgmWaiting = NormalizeAudioSettingPath(s.SoundBgmWaiting, DefaultSoundBgmWaitingFile);
+        s.SoundBgmHeist = NormalizeAudioSettingPath(s.SoundBgmHeist, DefaultSoundBgmHeistFile);
+        s.SoundBgmGetaway = NormalizeAudioSettingPath(s.SoundBgmGetaway, DefaultSoundBgmGetawayFile);
 
         s.JoinTimerId = string.IsNullOrWhiteSpace(s.JoinTimerId) ? def.JoinTimerId : s.JoinTimerId.Trim();
         s.CooldownTimerId = string.IsNullOrWhiteSpace(s.CooldownTimerId) ? def.CooldownTimerId : s.CooldownTimerId.Trim();
@@ -3827,12 +4627,30 @@ public class CPHInline
         if (TryConvertToInt(ReadLegacyString("heistMinParticipants", ""), out int minP)) s.MinParticipants = minP;
         if (TryConvertToDouble(ReadLegacyString("heistWinMultiplier", ""), out double mult)) s.WinMultiplier = mult;
         if (TryConvertToInt(ReadLegacyString("heistJoinTime", ""), out int joinT)) s.JoinTime = joinT;
+        if (TryConvertToInt(ReadLegacyString("heistHeistDuration", ""), out int heistDur)) s.HeistDuration = heistDur;
+        if (TryConvertToInt(ReadLegacyString("heistGetawayDuration", ""), out int getawayDur)) s.GetawayDuration = getawayDur;
         if (TryConvertToInt(ReadLegacyString("heistCooldown", ""), out int cd)) s.Cooldown = cd;
 
         if (TryConvertToInt(ReadLegacyString("heistChanceBroadcaster", ""), out int cBc)) s.ChanceBroadcaster = cBc;
         if (TryConvertToInt(ReadLegacyString("heistChanceMod", ""), out int cMod)) s.ChanceMod = cMod;
         if (TryConvertToInt(ReadLegacyString("heistChanceVip", ""), out int cVip)) s.ChanceVip = cVip;
         if (TryConvertToInt(ReadLegacyString("heistChanceUser", ""), out int cUsr)) s.ChanceUser = cUsr;
+        if (TryConvertToDouble(ReadLegacyString("heistSurvivalBonusPerStep", ""), out double sBonus)) s.SurvivalBonusPerStep = sBonus;
+        if (TryConvertToInt(ReadLegacyString("heistSurvivalBonusStepPlayers", ""), out int sStep)) s.SurvivalBonusStepPlayers = sStep;
+
+        string sndEn = ReadLegacyString("heistSoundsEnabled", "").Trim().ToLowerInvariant();
+        if (sndEn == "true" || sndEn == "1") s.SoundsEnabled = true;
+        else if (sndEn == "false" || sndEn == "0") s.SoundsEnabled = false;
+        if (TryConvertToInt(ReadLegacyString("heistSoundSfxVolume", ""), out int sfxVol)) s.SoundSfxVolume = sfxVol;
+        if (TryConvertToInt(ReadLegacyString("heistSoundBgmVolume", ""), out int bgmVol)) s.SoundBgmVolume = bgmVol;
+        s.SoundStart = ReadLegacyString("heistSoundStart", s.SoundStart);
+        s.SoundAbort = ReadLegacyString("heistSoundAbort", s.SoundAbort);
+        s.SoundSuccess = ReadLegacyString("heistSoundSuccess", s.SoundSuccess);
+        s.SoundPartial = ReadLegacyString("heistSoundPartial", s.SoundPartial);
+        s.SoundFailed = ReadLegacyString("heistSoundFailed", s.SoundFailed);
+        s.SoundBgmWaiting = ReadLegacyString("heistSoundBgmWaiting", s.SoundBgmWaiting);
+        s.SoundBgmHeist = ReadLegacyString("heistSoundBgmHeist", s.SoundBgmHeist);
+        s.SoundBgmGetaway = ReadLegacyString("heistSoundBgmGetaway", s.SoundBgmGetaway);
 
         string legacyJoinTimer = ReadLegacyString("heistJoinTimerId", "");
         if (!string.IsNullOrWhiteSpace(legacyJoinTimer)) s.JoinTimerId = legacyJoinTimer.Trim();
@@ -3911,8 +4729,13 @@ public class CPHInline
             string tmpPath = path + ".tmp";
             File.WriteAllText(tmpPath, json, new UTF8Encoding(false));
             if (File.Exists(path))
-                File.Delete(path);
-            File.Move(tmpPath, path);
+            {
+                File.Replace(tmpPath, path, null);
+            }
+            else
+            {
+                File.Move(tmpPath, path);
+            }
 
             CachedSettings = normalized;
             CachedSettingsPath = path;
@@ -3947,19 +4770,157 @@ public class CPHInline
         catch { }
     }
 
-    private string ReadStreamElementsJwtFileOnly()
+    // Windows DPAPI (ProtectedData, CurrentUser scope) via Reflection so no extra .sb DLL reference is required.
+    // Remains backwards-compatible with manually created plaintext secret files.
+    private const string DpapiSecretPrefix = "dpapi:";
+
+    private static bool ResolveProtectedDataTypes(out Type pdType, out Type scopeType)
+    {
+        pdType = Type.GetType("System.Security.Cryptography.ProtectedData, System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a", false)
+            ?? Type.GetType("System.Security.Cryptography.ProtectedData, System.Security.Cryptography.ProtectedData", false)
+            ?? Type.GetType("System.Security.Cryptography.ProtectedData, System.Security", false);
+        scopeType = Type.GetType("System.Security.Cryptography.DataProtectionScope, System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a", false)
+            ?? Type.GetType("System.Security.Cryptography.DataProtectionScope, System.Security.Cryptography.ProtectedData", false)
+            ?? Type.GetType("System.Security.Cryptography.DataProtectionScope, System.Security", false);
+        if (pdType == null || scopeType == null)
+        {
+            try
+            {
+                System.Reflection.Assembly asm = System.Reflection.Assembly.Load("System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a");
+                if (asm != null)
+                {
+                    pdType = asm.GetType("System.Security.Cryptography.ProtectedData", false);
+                    scopeType = asm.GetType("System.Security.Cryptography.DataProtectionScope", false);
+                }
+            }
+            catch { }
+        }
+        return pdType != null && scopeType != null;
+    }
+
+    private static bool TryProtectSecretDpapi(string plainText, out string protectedText)
+    {
+        protectedText = null;
+        try
+        {
+            if (!ResolveProtectedDataTypes(out Type pdType, out Type scopeType))
+                return false;
+
+            object currentUserScope = Enum.Parse(scopeType, "CurrentUser");
+            var method = pdType.GetMethod("Protect", new Type[] { typeof(byte[]), typeof(byte[]), scopeType });
+            if (method == null)
+                return false;
+
+            byte[] plainBytes = new UTF8Encoding(false).GetBytes(plainText);
+            byte[] cipherBytes = (byte[])method.Invoke(null, new object[] { plainBytes, null, currentUserScope });
+            if (cipherBytes == null || cipherBytes.Length == 0)
+                return false;
+
+            protectedText = DpapiSecretPrefix + Convert.ToBase64String(cipherBytes);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryUnprotectSecretDpapi(string storedText, out string plainText)
+    {
+        plainText = null;
+        try
+        {
+            if (string.IsNullOrEmpty(storedText) || !storedText.StartsWith(DpapiSecretPrefix, StringComparison.Ordinal))
+                return false;
+
+            if (!ResolveProtectedDataTypes(out Type pdType, out Type scopeType))
+                return false;
+
+            object currentUserScope = Enum.Parse(scopeType, "CurrentUser");
+            var method = pdType.GetMethod("Unprotect", new Type[] { typeof(byte[]), typeof(byte[]), scopeType });
+            if (method == null)
+                return false;
+
+            byte[] cipherBytes = Convert.FromBase64String(storedText.Substring(DpapiSecretPrefix.Length).Trim());
+            byte[] plainBytes = (byte[])method.Invoke(null, new object[] { cipherBytes, null, currentUserScope });
+            if (plainBytes == null)
+                return false;
+
+            plainText = new UTF8Encoding(false).GetString(plainBytes);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    protected string ReadSecretFile(string fileName)
     {
         try
         {
-            string jwtPath = GetStreamElementsJwtFilePath();
-            if (!string.IsNullOrEmpty(jwtPath) && File.Exists(jwtPath))
+            string safeName = Path.GetFileName(fileName ?? "");
+            if (string.IsNullOrEmpty(safeName)) return "";
+            string path = Path.Combine(GetDataDirectory(), safeName);
+            if (!File.Exists(path)) return "";
+            string raw = StripControlChars(File.ReadAllText(path, Encoding.UTF8)).Trim();
+            if (raw.StartsWith(DpapiSecretPrefix, StringComparison.Ordinal))
             {
-                string raw = File.ReadAllText(jwtPath, Encoding.UTF8);
-                return StripControlChars(raw).Trim();
+                return TryUnprotectSecretDpapi(raw, out string decrypted)
+                    ? StripControlChars(decrypted).Trim()
+                    : "";
             }
+            if (!string.IsNullOrEmpty(raw))
+            {
+                // Auto-migrate legacy plaintext secret file to Windows DPAPI (best-effort)
+                try { SaveSecretFile(safeName, raw); } catch { }
+            }
+            return raw;
         }
-        catch { }
-        return "";
+        catch
+        {
+            return "";
+        }
+    }
+
+    protected bool SaveSecretFile(string fileName, string secretValue)
+    {
+        try
+        {
+            string safeName = Path.GetFileName(fileName ?? "");
+            if (string.IsNullOrEmpty(safeName)) return false;
+            string dataDir = GetDataDirectory();
+            Directory.CreateDirectory(dataDir);
+            string path = Path.Combine(dataDir, safeName);
+            string cleaned = StripControlChars(secretValue ?? "").Trim();
+            if (string.IsNullOrEmpty(cleaned))
+            {
+                if (File.Exists(path)) File.Delete(path);
+                return true;
+            }
+            if (!TryProtectSecretDpapi(cleaned, out string toWrite) || string.IsNullOrEmpty(toWrite) || !toWrite.StartsWith(DpapiSecretPrefix, StringComparison.Ordinal))
+            {
+                CPH.LogWarn($"{LogTag} DPAPI nicht verfügbar - Secret wurde NICHT gespeichert (kein Klartext-Fallback).");
+                return false;
+            }
+            string tmpPath = path + ".tmp";
+            File.WriteAllText(tmpPath, toWrite, new UTF8Encoding(false));
+            if (File.Exists(path))
+                File.Replace(tmpPath, path, null);
+            else
+                File.Move(tmpPath, path);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            CPH.LogWarn($"[Bankheist] Failed to save secret file: {SanitizeLogText(ex.Message)}");
+            return false;
+        }
+    }
+
+    private string ReadStreamElementsJwtFileOnly()
+    {
+        return ReadSecretFile(StreamElementsJwtFileName);
     }
 
     private string GetStreamElementsJwt()
@@ -3974,27 +4935,7 @@ public class CPHInline
 
     private void SaveStreamElementsJwt(string jwt)
     {
-        try
-        {
-            string dataDir = GetDataDirectory();
-            Directory.CreateDirectory(dataDir);
-            string jwtPath = GetStreamElementsJwtFilePath();
-            string cleaned = StripControlChars(jwt ?? "").Trim();
-
-            if (string.IsNullOrEmpty(cleaned))
-            {
-                if (File.Exists(jwtPath))
-                    File.Delete(jwtPath);
-            }
-            else
-            {
-                File.WriteAllText(jwtPath, cleaned, new UTF8Encoding(false));
-            }
-        }
-        catch (Exception ex)
-        {
-            CPH.LogWarn($"[Bankheist] Could not save StreamElements JWT file: {SanitizeLogText(ex.Message)}");
-        }
+        SaveSecretFile(StreamElementsJwtFileName, jwt);
     }
 
     private bool HasLegacySettings()
@@ -4050,6 +4991,10 @@ public class CPHInline
     private string AbortLobbyAndRefundInternal()
     {
         bool wasActive = CPH.GetGlobalVar<bool>(VarHeistActive, false);
+        bool wasExecuting = CPH.GetGlobalVar<bool>(VarHeistExecuting, false);
+        HeistAbortRequested = true;
+        StopBgmAudio();
+
         string pointsVariable = GetConfigString("heistPointsVariable", "points");
         string joinTimerId = GetConfigString("heistJoinTimerId", "").Trim();
         string lang = GetStoredLanguageFast();
@@ -4078,8 +5023,9 @@ public class CPHInline
         ClearLobbyState();
         CPH.SetGlobalVar(VarHeistExecuting, false, false);
 
-        if (wasActive || refunded > 0)
+        if (wasActive || wasExecuting || refunded > 0)
         {
+            PlayConfiguredSfx("heistSoundAbort");
             string chatAbortMsg = (lang == "en")
                 ? $"🛑 The ongoing bank heist was cancelled by the streamer! All bets ({totalRefunded} {pointsWord}) have been refunded."
                 : $"🛑 Der laufende Bankraub wurde vom Streamer abgebrochen! Alle Einsätze ({totalRefunded} {pointsWord}) wurden erstattet.";
@@ -4971,6 +5917,7 @@ public class CPHInline
         <Border Grid.Row=""0"" Style=""{StaticResource CardStyle}"" Padding=""12,8"">
           <StackPanel Orientation=""Horizontal"">
             <Button x:Name=""Tab1SubBtn0"" Content=""⚙️ Allgemein"" Style=""{StaticResource DarkButton}"" Margin=""0,0,8,0"" Padding=""14,6""/>
+            <Button x:Name=""Tab1SubBtn2"" Content=""🔊 Sounds &amp; Audio"" Style=""{StaticResource DarkButton}"" Margin=""0,0,8,0"" Padding=""14,6""/>
             <Button x:Name=""Tab1SubBtn1"" Content=""🔧 Erweitert (Variablen)"" Style=""{StaticResource DarkButton}"" Padding=""14,6""/>
           </StackPanel>
         </Border>
@@ -4984,33 +5931,44 @@ public class CPHInline
         </Grid.ColumnDefinitions>
 
         <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"">
-          <StackPanel>
+          <ScrollViewer VerticalScrollBarVisibility=""Auto"" HorizontalScrollBarVisibility=""Disabled"">
+          <StackPanel Margin=""0,0,4,0"">
             <TextBlock Text=""🎯 EINSÄTZE &amp; ZEITEN"" Style=""{StaticResource CardTitleStyle}""/>
             <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
 
-            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+            <Grid Margin=""0,0,0,10""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
               <StackPanel><TextBlock Text=""Min. Einsatz (heistMinBet)""/><TextBlock Text=""Mindesteinsatz pro Spieler"" Style=""{StaticResource HintStyle}""/></StackPanel>
               <TextBox x:Name=""TxtMinBet"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
             </Grid>
 
-            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+            <Grid Margin=""0,0,0,10""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
               <StackPanel><TextBlock Text=""Max. Einsatz (heistMaxBet)""/><TextBlock Text=""Höchsteinsatz (auch für !heist all)"" Style=""{StaticResource HintStyle}""/></StackPanel>
               <TextBox x:Name=""TxtMaxBet"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
             </Grid>
 
-            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+            <Grid Margin=""0,0,0,10""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
               <StackPanel><TextBlock Text=""Min. Teilnehmer (heistMinParticipants)""/><TextBlock Text=""Darunter Abbruch + Rückerstattung"" Style=""{StaticResource HintStyle}""/></StackPanel>
               <TextBox x:Name=""TxtMinPart"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
             </Grid>
 
-            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+            <Grid Margin=""0,0,0,10""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
               <StackPanel><TextBlock Text=""Gewinn-Multiplikator (heistWinMultiplier)""/><TextBlock Text=""Gesamtauszahlung = Einsatz × Faktor"" Style=""{StaticResource HintStyle}""/></StackPanel>
               <TextBox x:Name=""TxtMult"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
             </Grid>
 
-            <Grid Margin=""0,0,0,12""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+            <Grid Margin=""0,0,0,10""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
               <StackPanel><TextBlock Text=""Beitrittszeit in Sek. (heistJoinTime)""/><TextBlock Text=""Dauer der Lobby-Phase"" Style=""{StaticResource HintStyle}""/></StackPanel>
               <TextBox x:Name=""TxtJoinTime"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+
+            <Grid Margin=""0,0,0,10""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Raub-Dauer in Sek. (heistHeistDuration)""/><TextBlock Text=""Dauer der Heist-Phase inkl. BGM (0 = sofort)"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtHeistDuration"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+            </Grid>
+
+            <Grid Margin=""0,0,0,10""><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
+              <StackPanel><TextBlock Text=""Flucht-Dauer in Sek. (heistGetawayDuration)""/><TextBlock Text=""Dauer der Getaway-Phase inkl. BGM (0 = aus)"" Style=""{StaticResource HintStyle}""/></StackPanel>
+              <TextBox x:Name=""TxtGetawayDuration"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
             </Grid>
 
             <Grid><Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""120""/></Grid.ColumnDefinitions>
@@ -5018,30 +5976,55 @@ public class CPHInline
               <TextBox x:Name=""TxtCooldown"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
             </Grid>
           </StackPanel>
+          </ScrollViewer>
         </Border>
 
         <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
-          <DockPanel LastChildFill=""False"">
-            <StackPanel DockPanel.Dock=""Top"">
-              <TextBlock Text=""🛡️ ÜBERLEBENSCHANCEN NACH ROLLE (0 – 100 %)"" Style=""{StaticResource CardTitleStyle}""/>
-              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,14""/>
-
-              <DockPanel Margin=""0,0,0,4""><TextBlock Text=""👑 Broadcaster (heistChanceBroadcaster)""/><TextBlock x:Name=""LblChanceBc"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
-              <Slider x:Name=""SldChanceBc"" Style=""{StaticResource PurpleSlider}"" Margin=""0,0,0,14""/>
-
-              <DockPanel Margin=""0,0,0,4""><TextBlock Text=""⚔️ Moderator (heistChanceMod)""/><TextBlock x:Name=""LblChanceMod"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
-              <Slider x:Name=""SldChanceMod"" Style=""{StaticResource PurpleSlider}"" Margin=""0,0,0,14""/>
-
-              <DockPanel Margin=""0,0,0,4""><TextBlock Text=""💎 VIP (heistChanceVip)""/><TextBlock x:Name=""LblChanceVip"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
-              <Slider x:Name=""SldChanceVip"" Style=""{StaticResource PurpleSlider}"" Margin=""0,0,0,14""/>
-
-              <DockPanel Margin=""0,0,0,4""><TextBlock Text=""👤 Zuschauer (heistChanceUser)""/><TextBlock x:Name=""LblChanceUser"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
-              <Slider x:Name=""SldChanceUser"" Style=""{StaticResource PurpleSlider}""/>
-            </StackPanel>
-
-            <Border DockPanel.Dock=""Bottom"" Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"">
-              <TextBlock x:Name=""TxtCalcPreview"" Foreground=""#C4C4DC"" FontSize=""12"" TextWrapping=""Wrap"" LineHeight=""19""/>
+          <DockPanel LastChildFill=""True"">
+            <Border DockPanel.Dock=""Bottom"" Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,9"" Margin=""0,10,0,0"">
+              <TextBlock x:Name=""TxtCalcPreview"" Foreground=""#C4C4DC"" FontSize=""11.8"" TextWrapping=""Wrap"" LineHeight=""18""/>
             </Border>
+
+            <ScrollViewer VerticalScrollBarVisibility=""Auto"" HorizontalScrollBarVisibility=""Disabled"">
+            <StackPanel Margin=""0,0,4,0"">
+              <TextBlock Text=""🛡️ ÜBERLEBENSCHANCEN NACH ROLLE (0 – 100 %)"" Style=""{StaticResource CardTitleStyle}""/>
+              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,10""/>
+
+              <DockPanel Margin=""0,0,0,2""><TextBlock Text=""👑 Broadcaster (heistChanceBroadcaster)""/><TextBlock x:Name=""LblChanceBc"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
+              <Slider x:Name=""SldChanceBc"" Style=""{StaticResource PurpleSlider}"" Margin=""0,0,0,10""/>
+
+              <DockPanel Margin=""0,0,0,2""><TextBlock Text=""⚔️ Moderator (heistChanceMod)""/><TextBlock x:Name=""LblChanceMod"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
+              <Slider x:Name=""SldChanceMod"" Style=""{StaticResource PurpleSlider}"" Margin=""0,0,0,10""/>
+
+              <DockPanel Margin=""0,0,0,2""><TextBlock Text=""💎 VIP (heistChanceVip)""/><TextBlock x:Name=""LblChanceVip"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
+              <Slider x:Name=""SldChanceVip"" Style=""{StaticResource PurpleSlider}"" Margin=""0,0,0,10""/>
+
+              <DockPanel Margin=""0,0,0,2""><TextBlock Text=""👤 Zuschauer (heistChanceUser)""/><TextBlock x:Name=""LblChanceUser"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas""/></DockPanel>
+              <Slider x:Name=""SldChanceUser"" Style=""{StaticResource PurpleSlider}"" Margin=""0,0,0,12""/>
+
+              <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,10""/>
+              <TextBlock Text=""👥 CREW-BONUS (ÜBERLEBENSCHANCE)"" Style=""{StaticResource CardTitleStyle}"" Margin=""0,0,0,6""/>
+
+              <DockPanel Margin=""0,0,0,2"">
+                <TextBlock Text=""Bonus pro Stufe (0,00 % – 1,00 %)""/>
+                <TextBlock x:Name=""LblBonusPerStep"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#86EFAC"" FontWeight=""Bold"" FontFamily=""Consolas""/>
+              </DockPanel>
+              <Grid Margin=""0,0,0,8"">
+                <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""8""/><ColumnDefinition Width=""78""/></Grid.ColumnDefinitions>
+                <Slider x:Name=""SldBonusPerStep"" Grid.Column=""0"" Style=""{StaticResource PurpleSlider}"" Minimum=""0"" Maximum=""1"" TickFrequency=""0.05"" IsSnapToTickEnabled=""False"" VerticalAlignment=""Center""/>
+                <TextBox x:Name=""TxtBonusPerStep"" Grid.Column=""2"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right"" ToolTip=""Erhöhung in Prozentpunkten (0.00 bis 1.00)""/>
+              </Grid>
+
+              <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""78""/></Grid.ColumnDefinitions>
+                <StackPanel>
+                  <TextBlock Text=""Pro X weitere Spieler (heistSurvivalBonusStepPlayers)""/>
+                  <TextBlock Text=""Additiver Bonus je vollem X-Block (max. 100 %)"" Style=""{StaticResource HintStyle}""/>
+                </StackPanel>
+                <TextBox x:Name=""TxtBonusStepPlayers"" Grid.Column=""1"" Style=""{StaticResource DarkTextBox}"" TextAlignment=""Right""/>
+              </Grid>
+            </StackPanel>
+            </ScrollViewer>
           </DockPanel>
         </Border>
       </Grid>
@@ -5143,6 +6126,147 @@ public class CPHInline
                       <Button x:Name=""BtnCustomVarApply"" Grid.Column=""2"" Content=""Setzen"" Style=""{StaticResource PrimaryButton}"" Padding=""10,4""/>
                     </Grid>
                   </StackPanel>
+                </Border>
+              </DockPanel>
+            </Border>
+          </Grid>
+        </Grid>
+
+        <!-- TAB 1 SUBMENÜ 2: SOUNDS & AUDIO -->
+        <Grid x:Name=""Tab1SubPanel2"" Grid.Row=""2"" Visibility=""Collapsed"">
+          <Grid.RowDefinitions>
+            <RowDefinition Height=""Auto""/>
+            <RowDefinition Height=""12""/>
+            <RowDefinition Height=""*""/>
+          </Grid.RowDefinitions>
+
+          <Border Grid.Row=""0"" Style=""{StaticResource CardStyle}"" Padding=""14,10"">
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width=""Auto""/>
+                <ColumnDefinition Width=""24""/>
+                <ColumnDefinition Width=""*""/>
+                <ColumnDefinition Width=""18""/>
+                <ColumnDefinition Width=""*""/>
+                <ColumnDefinition Width=""18""/>
+                <ColumnDefinition Width=""Auto""/>
+              </Grid.ColumnDefinitions>
+
+              <CheckBox x:Name=""ChkSoundsEnabled"" Grid.Column=""0"" Content=""🔊 Sounds aktiviert"" Style=""{StaticResource DarkCheckBox}"" VerticalAlignment=""Center""/>
+
+              <StackPanel Grid.Column=""2"" VerticalAlignment=""Center"">
+                <DockPanel Margin=""0,0,0,2""><TextBlock Text=""🎬 SFX-Lautstärke"" FontSize=""12""/><TextBlock x:Name=""LblSfxVol"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#C49BFF"" FontWeight=""Bold"" FontFamily=""Consolas"" FontSize=""12""/></DockPanel>
+                <Slider x:Name=""SldSfxVol"" Style=""{StaticResource PurpleSlider}""/>
+              </StackPanel>
+
+              <StackPanel Grid.Column=""4"" VerticalAlignment=""Center"">
+                <DockPanel Margin=""0,0,0,2""><TextBlock Text=""🎵 BGM-Lautstärke"" FontSize=""12""/><TextBlock x:Name=""LblBgmVol"" DockPanel.Dock=""Right"" HorizontalAlignment=""Right"" Foreground=""#86EFAC"" FontWeight=""Bold"" FontFamily=""Consolas"" FontSize=""12""/></DockPanel>
+                <Slider x:Name=""SldBgmVol"" Style=""{StaticResource PurpleSlider}""/>
+              </StackPanel>
+
+              <Button x:Name=""BtnStopAllSounds"" Grid.Column=""6"" Content=""⏹ Alle stoppen"" Style=""{StaticResource DangerButton}"" Padding=""12,6"" VerticalAlignment=""Center""/>
+            </Grid>
+          </Border>
+
+          <Grid Grid.Row=""2"">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width=""*""/>
+              <ColumnDefinition Width=""16""/>
+              <ColumnDefinition Width=""*""/>
+            </Grid.ColumnDefinitions>
+
+            <!-- LINKE CARD: EVENT-SOUNDS (ONE-SHOT) -->
+            <Border Grid.Column=""0"" Style=""{StaticResource CardStyle}"">
+              <ScrollViewer VerticalScrollBarVisibility=""Auto"" HorizontalScrollBarVisibility=""Disabled"">
+              <StackPanel Margin=""0,0,4,0"">
+                <TextBlock Text=""🎬 EVENT-SOUNDS (ONE-SHOT SFX)"" Style=""{StaticResource CardTitleStyle}""/>
+                <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,10""/>
+
+                <TextBlock Text=""🚨 Start (Lobby gestartet)"" FontSize=""12"" Margin=""0,0,0,3""/>
+                <Grid Margin=""0,0,0,9"">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""32""/></Grid.ColumnDefinitions>
+                  <TextBox x:Name=""TxtSndStart"" Grid.Column=""0"" Style=""{StaticResource DarkTextBox}"" FontSize=""11.5""/>
+                  <Button x:Name=""BtnBrowseSndStart"" Grid.Column=""2"" Content=""📁"" Style=""{StaticResource DarkButton}"" Padding=""0,4"" ToolTip=""Audiodatei auswählen""/>
+                  <Button x:Name=""BtnTestSndStart"" Grid.Column=""4"" Content=""▶"" Style=""{StaticResource GreenButton}"" Padding=""0,4"" ToolTip=""Sound testen""/>
+                  <Button x:Name=""BtnClearSndStart"" Grid.Column=""6"" Content=""✕"" Style=""{StaticResource DangerButton}"" Padding=""0,4"" ToolTip=""Pfad leeren""/>
+                </Grid>
+
+                <TextBlock Text=""🛑 Abort (Abbruch / zu wenig Spieler)"" FontSize=""12"" Margin=""0,0,0,3""/>
+                <Grid Margin=""0,0,0,9"">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""32""/></Grid.ColumnDefinitions>
+                  <TextBox x:Name=""TxtSndAbort"" Grid.Column=""0"" Style=""{StaticResource DarkTextBox}"" FontSize=""11.5""/>
+                  <Button x:Name=""BtnBrowseSndAbort"" Grid.Column=""2"" Content=""📁"" Style=""{StaticResource DarkButton}"" Padding=""0,4"" ToolTip=""Audiodatei auswählen""/>
+                  <Button x:Name=""BtnTestSndAbort"" Grid.Column=""4"" Content=""▶"" Style=""{StaticResource GreenButton}"" Padding=""0,4"" ToolTip=""Sound testen""/>
+                  <Button x:Name=""BtnClearSndAbort"" Grid.Column=""6"" Content=""✕"" Style=""{StaticResource DangerButton}"" Padding=""0,4"" ToolTip=""Pfad leeren""/>
+                </Grid>
+
+                <TextBlock Text=""🏆 Successful (Alle entkommen)"" FontSize=""12"" Margin=""0,0,0,3""/>
+                <Grid Margin=""0,0,0,9"">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""32""/></Grid.ColumnDefinitions>
+                  <TextBox x:Name=""TxtSndSuccess"" Grid.Column=""0"" Style=""{StaticResource DarkTextBox}"" FontSize=""11.5""/>
+                  <Button x:Name=""BtnBrowseSndSuccess"" Grid.Column=""2"" Content=""📁"" Style=""{StaticResource DarkButton}"" Padding=""0,4"" ToolTip=""Audiodatei auswählen""/>
+                  <Button x:Name=""BtnTestSndSuccess"" Grid.Column=""4"" Content=""▶"" Style=""{StaticResource GreenButton}"" Padding=""0,4"" ToolTip=""Sound testen""/>
+                  <Button x:Name=""BtnClearSndSuccess"" Grid.Column=""6"" Content=""✕"" Style=""{StaticResource DangerButton}"" Padding=""0,4"" ToolTip=""Pfad leeren""/>
+                </Grid>
+
+                <TextBlock Text=""⚠️ Partially Successful (Teilerfolg)"" FontSize=""12"" Margin=""0,0,0,3""/>
+                <Grid Margin=""0,0,0,9"">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""32""/></Grid.ColumnDefinitions>
+                  <TextBox x:Name=""TxtSndPartial"" Grid.Column=""0"" Style=""{StaticResource DarkTextBox}"" FontSize=""11.5""/>
+                  <Button x:Name=""BtnBrowseSndPartial"" Grid.Column=""2"" Content=""📁"" Style=""{StaticResource DarkButton}"" Padding=""0,4"" ToolTip=""Audiodatei auswählen""/>
+                  <Button x:Name=""BtnTestSndPartial"" Grid.Column=""4"" Content=""▶"" Style=""{StaticResource GreenButton}"" Padding=""0,4"" ToolTip=""Sound testen""/>
+                  <Button x:Name=""BtnClearSndPartial"" Grid.Column=""6"" Content=""✕"" Style=""{StaticResource DangerButton}"" Padding=""0,4"" ToolTip=""Pfad leeren""/>
+                </Grid>
+
+                <TextBlock Text=""💀 Failed (Alle geschnappt)"" FontSize=""12"" Margin=""0,0,0,3""/>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""32""/></Grid.ColumnDefinitions>
+                  <TextBox x:Name=""TxtSndFailed"" Grid.Column=""0"" Style=""{StaticResource DarkTextBox}"" FontSize=""11.5""/>
+                  <Button x:Name=""BtnBrowseSndFailed"" Grid.Column=""2"" Content=""📁"" Style=""{StaticResource DarkButton}"" Padding=""0,4"" ToolTip=""Audiodatei auswählen""/>
+                  <Button x:Name=""BtnTestSndFailed"" Grid.Column=""4"" Content=""▶"" Style=""{StaticResource GreenButton}"" Padding=""0,4"" ToolTip=""Sound testen""/>
+                  <Button x:Name=""BtnClearSndFailed"" Grid.Column=""6"" Content=""✕"" Style=""{StaticResource DangerButton}"" Padding=""0,4"" ToolTip=""Pfad leeren""/>
+                </Grid>
+              </StackPanel>
+              </ScrollViewer>
+            </Border>
+
+            <!-- RECHTE CARD: HINTERGRUNDMUSIK (LOOP) -->
+            <Border Grid.Column=""2"" Style=""{StaticResource CardStyle}"">
+              <DockPanel LastChildFill=""False"">
+                <StackPanel DockPanel.Dock=""Top"">
+                  <TextBlock Text=""🎵 HINTERGRUNDMUSIK (AUTO-LOOP BGM)"" Style=""{StaticResource CardTitleStyle}""/>
+                  <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,10""/>
+
+                  <TextBlock Text=""⏳ Waiting for Start (Lobby-Wartezeit)"" FontSize=""12"" Margin=""0,0,0,3""/>
+                  <Grid Margin=""0,0,0,11"">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""32""/></Grid.ColumnDefinitions>
+                    <TextBox x:Name=""TxtSndBgmWaiting"" Grid.Column=""0"" Style=""{StaticResource DarkTextBox}"" FontSize=""11.5""/>
+                    <Button x:Name=""BtnBrowseSndBgmWaiting"" Grid.Column=""2"" Content=""📁"" Style=""{StaticResource DarkButton}"" Padding=""0,4"" ToolTip=""Audiodatei auswählen""/>
+                    <Button x:Name=""BtnTestSndBgmWaiting"" Grid.Column=""4"" Content=""▶"" Style=""{StaticResource GreenButton}"" Padding=""0,4"" ToolTip=""Loop testen""/>
+                    <Button x:Name=""BtnClearSndBgmWaiting"" Grid.Column=""6"" Content=""✕"" Style=""{StaticResource DangerButton}"" Padding=""0,4"" ToolTip=""Pfad leeren""/>
+                  </Grid>
+
+                  <TextBlock Text=""💰 While the Heist (Während des Raubs)"" FontSize=""12"" Margin=""0,0,0,3""/>
+                  <Grid Margin=""0,0,0,11"">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""32""/></Grid.ColumnDefinitions>
+                    <TextBox x:Name=""TxtSndBgmHeist"" Grid.Column=""0"" Style=""{StaticResource DarkTextBox}"" FontSize=""11.5""/>
+                    <Button x:Name=""BtnBrowseSndBgmHeist"" Grid.Column=""2"" Content=""📁"" Style=""{StaticResource DarkButton}"" Padding=""0,4"" ToolTip=""Audiodatei auswählen""/>
+                    <Button x:Name=""BtnTestSndBgmHeist"" Grid.Column=""4"" Content=""▶"" Style=""{StaticResource GreenButton}"" Padding=""0,4"" ToolTip=""Loop testen""/>
+                    <Button x:Name=""BtnClearSndBgmHeist"" Grid.Column=""6"" Content=""✕"" Style=""{StaticResource DangerButton}"" Padding=""0,4"" ToolTip=""Pfad leeren""/>
+                  </Grid>
+
+                  <TextBlock Text=""🚓 While Getaway (Während der Flucht)"" FontSize=""12"" Margin=""0,0,0,3""/>
+                  <Grid Margin=""0,0,0,11"">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""34""/><ColumnDefinition Width=""4""/><ColumnDefinition Width=""32""/></Grid.ColumnDefinitions>
+                    <TextBox x:Name=""TxtSndBgmGetaway"" Grid.Column=""0"" Style=""{StaticResource DarkTextBox}"" FontSize=""11.5""/>
+                    <Button x:Name=""BtnBrowseSndBgmGetaway"" Grid.Column=""2"" Content=""📁"" Style=""{StaticResource DarkButton}"" Padding=""0,4"" ToolTip=""Audiodatei auswählen""/>
+                    <Button x:Name=""BtnTestSndBgmGetaway"" Grid.Column=""4"" Content=""▶"" Style=""{StaticResource GreenButton}"" Padding=""0,4"" ToolTip=""Loop testen""/>
+                    <Button x:Name=""BtnClearSndBgmGetaway"" Grid.Column=""6"" Content=""✕"" Style=""{StaticResource DangerButton}"" Padding=""0,4"" ToolTip=""Pfad leeren""/>
+                  </Grid>
+                </StackPanel>
+
+                <Border DockPanel.Dock=""Bottom"" Background=""#17171E"" BorderBrush=""#3E3E54"" BorderThickness=""1"" CornerRadius=""6"" Padding=""12,10"">
+                  <TextBlock Text=""💡 Hinweis zu den Phasen-Loops:&#10;• Unterstützte Formate: MP3, WAV, WMA, M4A, AAC.&#10;• BGM-Tracks loopen automatisch und stoppen sofort beim Phasenwechsel, Abbruch oder Ergebnis.&#10;• Stelle unter „⚙️ Allgemein“ die Raub-Dauer &amp; Flucht-Dauer (&gt; 0 Sek.) ein, damit Heist- &amp; Getaway-BGM voll ausgespielt werden."" Style=""{StaticResource HintStyle}"" LineHeight=""18""/>
                 </Border>
               </DockPanel>
             </Border>
@@ -5299,7 +6423,17 @@ public class CPHInline
             </Border>
 
             <CheckBox x:Name=""ChkAutoUpd"" Content=""Automatisch auf Updates prüfen (alle 24h)"" Style=""{StaticResource DarkCheckBox}"" Margin=""0,0,0,10""/>
-            <CheckBox x:Name=""ChkNotifyChat"" Content=""Bei neuem Update im Twitch-Chat benachrichtigen"" Style=""{StaticResource DarkCheckBox}""/>
+            <CheckBox x:Name=""ChkNotifyChat"" Content=""Bei neuem Update im Twitch-Chat benachrichtigen"" Style=""{StaticResource DarkCheckBox}"" Margin=""0,0,0,14""/>
+
+            <Border Height=""1"" Background=""#30303E"" Margin=""0,0,0,12""/>
+            <TextBlock Text=""🔑 GITHUB-TOKEN (OPTIONAL, DPAPI-VERSCHLÜSSELT)"" Style=""{StaticResource CardTitleStyle}""/>
+            <TextBlock x:Name=""TxtTokenStatus"" Text=""Status: wird geprüft..."" Style=""{StaticResource HintStyle}"" Margin=""0,0,0,6""/>
+            <PasswordBox x:Name=""PwdGitHubToken"" Background=""#17171E"" Foreground=""#F0F0F8"" BorderBrush=""#3A3A4C"" BorderThickness=""1"" Padding=""8,5"" CaretBrush=""#F0F0F8"" Margin=""0,0,0,8""/>
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width=""*""/><ColumnDefinition Width=""8""/><ColumnDefinition Width=""Auto""/></Grid.ColumnDefinitions>
+              <Button x:Name=""BtnSaveToken"" Grid.Column=""0"" Content=""🔒 Token verschlüsselt speichern"" Style=""{StaticResource DarkButton}""/>
+              <Button x:Name=""BtnClearToken"" Grid.Column=""2"" Content=""🗑️ Entfernen"" Style=""{StaticResource DangerButton}""/>
+            </Grid>
           </StackPanel>
         </Border>
 
@@ -5492,16 +6626,18 @@ public class CPHInline
         }
         selectTab(0);
 
-        // Tab 1 Sub-Navigation (Allgemein / Erweitert - Live-Variablen-Editor)
+        // Tab 1 Sub-Navigation (Allgemein / Erweitert / Sounds & Audio)
         var tab1SubBtns = new Button[]
         {
             (Button)win.FindName("Tab1SubBtn0"),
-            (Button)win.FindName("Tab1SubBtn1")
+            (Button)win.FindName("Tab1SubBtn1"),
+            (Button)win.FindName("Tab1SubBtn2")
         };
         var tab1SubPanels = new UIElement[]
         {
             (UIElement)win.FindName("Tab1SubPanel0"),
-            (UIElement)win.FindName("Tab1SubPanel1")
+            (UIElement)win.FindName("Tab1SubPanel1"),
+            (UIElement)win.FindName("Tab1SubPanel2")
         };
 
         var cmbVarCat = (ComboBox)win.FindName("CmbVarCat");
@@ -5646,6 +6782,7 @@ public class CPHInline
         };
         tab1SubBtns[0].Click += delegate { selectTab1Sub(0); };
         tab1SubBtns[1].Click += delegate { selectTab1Sub(1); };
+        tab1SubBtns[2].Click += delegate { selectTab1Sub(2); };
         selectTab1Sub(0);
 
         cmbVarCat.SelectionChanged += delegate { if (!suppressPluginVarCatChange) refreshPluginVarsList(false); };
@@ -5745,6 +6882,8 @@ public class CPHInline
         var txtMinPart = (TextBox)win.FindName("TxtMinPart");
         var txtMult = (TextBox)win.FindName("TxtMult");
         var txtJoinTime = (TextBox)win.FindName("TxtJoinTime");
+        var txtHeistDuration = (TextBox)win.FindName("TxtHeistDuration");
+        var txtGetawayDuration = (TextBox)win.FindName("TxtGetawayDuration");
         var txtCooldown = (TextBox)win.FindName("TxtCooldown");
         var sldBc = (Slider)win.FindName("SldChanceBc");
         var sldMod = (Slider)win.FindName("SldChanceMod");
@@ -5754,7 +6893,28 @@ public class CPHInline
         var lblMod = (TextBlock)win.FindName("LblChanceMod");
         var lblVip = (TextBlock)win.FindName("LblChanceVip");
         var lblUser = (TextBlock)win.FindName("LblChanceUser");
+        var sldBonusPerStep = (Slider)win.FindName("SldBonusPerStep");
+        var txtBonusPerStep = (TextBox)win.FindName("TxtBonusPerStep");
+        var lblBonusPerStep = (TextBlock)win.FindName("LblBonusPerStep");
+        var txtBonusStepPlayers = (TextBox)win.FindName("TxtBonusStepPlayers");
         var txtCalcPreview = (TextBlock)win.FindName("TxtCalcPreview");
+
+        // Tab 1 Sub-Menu 2 (Sounds & Audio) controls
+        var chkSoundsEnabled = (CheckBox)win.FindName("ChkSoundsEnabled");
+        var sldSfxVol = (Slider)win.FindName("SldSfxVol");
+        var lblSfxVol = (TextBlock)win.FindName("LblSfxVol");
+        var sldBgmVol = (Slider)win.FindName("SldBgmVol");
+        var lblBgmVol = (TextBlock)win.FindName("LblBgmVol");
+        var btnStopAllSounds = (Button)win.FindName("BtnStopAllSounds");
+
+        var txtSndStart = (TextBox)win.FindName("TxtSndStart");
+        var txtSndAbort = (TextBox)win.FindName("TxtSndAbort");
+        var txtSndSuccess = (TextBox)win.FindName("TxtSndSuccess");
+        var txtSndPartial = (TextBox)win.FindName("TxtSndPartial");
+        var txtSndFailed = (TextBox)win.FindName("TxtSndFailed");
+        var txtSndBgmWaiting = (TextBox)win.FindName("TxtSndBgmWaiting");
+        var txtSndBgmHeist = (TextBox)win.FindName("TxtSndBgmHeist");
+        var txtSndBgmGetaway = (TextBox)win.FindName("TxtSndBgmGetaway");
 
         // Tab 2 controls
         var rbPtsSb = (RadioButton)win.FindName("RbPtsSb");
@@ -5785,12 +6945,16 @@ public class CPHInline
         var txtUpdBannerRemote = (TextBlock)win.FindName("TxtUpdBannerRemote");
         var txtUpdBannerStatus = (TextBlock)win.FindName("TxtUpdBannerStatus");
         bool isWindowClosed = false;
-        win.Closed += delegate { isWindowClosed = true; };
+        win.Closed += delegate { isWindowClosed = true; StopPreviewAudio(); };
         bool suppressChanCheck = false;
         var rbChanStable = (RadioButton)win.FindName("RbChanStable");
         var rbChanDev = (RadioButton)win.FindName("RbChanDev");
         var chkAutoUpd = (CheckBox)win.FindName("ChkAutoUpd");
         var chkNotifyChat = (CheckBox)win.FindName("ChkNotifyChat");
+        var txtTokenStatus = (TextBlock)win.FindName("TxtTokenStatus");
+        var pwdGitHubToken = (PasswordBox)win.FindName("PwdGitHubToken");
+        var btnSaveToken = (Button)win.FindName("BtnSaveToken");
+        var btnClearToken = (Button)win.FindName("BtnClearToken");
         var btnCheckNow = (Button)win.FindName("BtnCheckNow");
         var btnDlUpdate = (Button)win.FindName("BtnDlUpdate");
         var btnRollback = (Button)win.FindName("BtnRollback");
@@ -5825,9 +6989,14 @@ public class CPHInline
             double mult = TryConvertToDouble(txtMult.Text, out double parsedMult) && parsedMult > 0 ? parsedMult : 1.8;
             long exWin = CalculatePayout(500, mult);
             long maxWin = CalculatePayout(maxB, mult);
+            double bonusStep = TryConvertToDouble(txtBonusPerStep.Text, out double parsedBonus) ? ClampSurvivalBonus(parsedBonus) : ClampSurvivalBonus(sldBonusPerStep.Value);
+            int stepPlayers = TryConvertToInt(txtBonusStepPlayers.Text, out int parsedStep) && parsedStep >= 1 ? parsedStep : 1;
+            int userBase = (int)sldUser.Value;
+            double bonusAt10 = CalculateCrewSurvivalBonus(10, bonusStep, stepPlayers);
+            double effAt10 = CalculateEffectiveSurvivalChance(userBase, 10, bonusStep, stepPlayers);
             txtCalcPreview.Text = $"📊 Live-Rechenbeispiel:\n" +
-                                  $"500 Einsatz × {mult.ToString("0.00", CultureInfo.InvariantCulture)} = {exWin} Auszahlung (+{exWin - 500} Gewinn)\n" +
-                                  $"Max ({maxB}) → {maxWin} Auszahlung (+{maxWin - maxB} Gewinn)";
+                                  $"500 Einsatz × {mult.ToString("0.00", CultureInfo.InvariantCulture)} = {exWin} Auszahlung (+{exWin - 500} Gewinn) | Max ({maxB}) → {maxWin}\n" +
+                                  $"👥 Crew-Bonus (10 Spieler, +{bonusStep.ToString("0.00", CultureInfo.InvariantCulture)}% je {stepPlayers} weitere): +{bonusAt10.ToString("0.00", CultureInfo.InvariantCulture)}% → Zuschauer: {effAt10.ToString("0.00", CultureInfo.InvariantCulture)}%";
         };
 
         var bdPtsSb = (Border)win.FindName("BdPtsSb");
@@ -5895,6 +7064,8 @@ public class CPHInline
             }
         };
 
+        bool suppressBonusSync = false;
+
         Action<BankheistSettings> bindToUi = delegate(BankheistSettings s)
         {
             txtMinBet.Text = s.MinBet.ToString(CultureInfo.InvariantCulture);
@@ -5902,6 +7073,8 @@ public class CPHInline
             txtMinPart.Text = s.MinParticipants.ToString(CultureInfo.InvariantCulture);
             txtMult.Text = s.WinMultiplier.ToString("0.00", CultureInfo.InvariantCulture);
             txtJoinTime.Text = s.JoinTime.ToString(CultureInfo.InvariantCulture);
+            txtHeistDuration.Text = Math.Max(0, s.HeistDuration).ToString(CultureInfo.InvariantCulture);
+            txtGetawayDuration.Text = Math.Max(0, s.GetawayDuration).ToString(CultureInfo.InvariantCulture);
             txtCooldown.Text = s.Cooldown.ToString(CultureInfo.InvariantCulture);
 
             sldBc.Value = ClampPercentage(s.ChanceBroadcaster);
@@ -5912,7 +7085,29 @@ public class CPHInline
             lblMod.Text = ((int)sldMod.Value) + " %";
             lblVip.Text = ((int)sldVip.Value) + " %";
             lblUser.Text = ((int)sldUser.Value) + " %";
+
+            suppressBonusSync = true;
+            double cleanBonus = ClampSurvivalBonus(s.SurvivalBonusPerStep);
+            sldBonusPerStep.Value = cleanBonus;
+            txtBonusPerStep.Text = cleanBonus.ToString("0.00", CultureInfo.InvariantCulture);
+            lblBonusPerStep.Text = "+" + cleanBonus.ToString("0.00", CultureInfo.InvariantCulture) + " %";
+            txtBonusStepPlayers.Text = Math.Max(1, s.SurvivalBonusStepPlayers).ToString(CultureInfo.InvariantCulture);
+            suppressBonusSync = false;
             updateCalcPreview();
+
+            chkSoundsEnabled.IsChecked = s.SoundsEnabled;
+            sldSfxVol.Value = ClampPercentage(s.SoundSfxVolume);
+            lblSfxVol.Text = ((int)sldSfxVol.Value) + " %";
+            sldBgmVol.Value = ClampPercentage(s.SoundBgmVolume);
+            lblBgmVol.Text = ((int)sldBgmVol.Value) + " %";
+            txtSndStart.Text = s.SoundStart ?? "";
+            txtSndAbort.Text = s.SoundAbort ?? "";
+            txtSndSuccess.Text = s.SoundSuccess ?? "";
+            txtSndPartial.Text = s.SoundPartial ?? "";
+            txtSndFailed.Text = s.SoundFailed ?? "";
+            txtSndBgmWaiting.Text = s.SoundBgmWaiting ?? "";
+            txtSndBgmHeist.Text = s.SoundBgmHeist ?? "";
+            txtSndBgmGetaway.Text = s.SoundBgmGetaway ?? "";
 
             rbPtsSe.IsChecked = s.PointsSystem == "streamelements";
             rbPtsSb.IsChecked = s.PointsSystem != "streamelements";
@@ -5947,9 +7142,144 @@ public class CPHInline
         sldBc.ValueChanged += delegate { lblBc.Text = ((int)sldBc.Value) + " %"; };
         sldMod.ValueChanged += delegate { lblMod.Text = ((int)sldMod.Value) + " %"; };
         sldVip.ValueChanged += delegate { lblVip.Text = ((int)sldVip.Value) + " %"; };
-        sldUser.ValueChanged += delegate { lblUser.Text = ((int)sldUser.Value) + " %"; };
+        sldUser.ValueChanged += delegate { lblUser.Text = ((int)sldUser.Value) + " %"; updateCalcPreview(); };
         txtMaxBet.TextChanged += delegate { updateCalcPreview(); };
         txtMult.TextChanged += delegate { updateCalcPreview(); };
+
+        sldBonusPerStep.ValueChanged += delegate
+        {
+            if (suppressBonusSync) return;
+            suppressBonusSync = true;
+            double v = ClampSurvivalBonus(sldBonusPerStep.Value);
+            txtBonusPerStep.Text = v.ToString("0.00", CultureInfo.InvariantCulture);
+            lblBonusPerStep.Text = "+" + v.ToString("0.00", CultureInfo.InvariantCulture) + " %";
+            suppressBonusSync = false;
+            updateCalcPreview();
+        };
+        txtBonusPerStep.TextChanged += delegate
+        {
+            if (suppressBonusSync) return;
+            if (TryConvertToDouble(txtBonusPerStep.Text, out double parsed))
+            {
+                suppressBonusSync = true;
+                double v = ClampSurvivalBonus(parsed);
+                sldBonusPerStep.Value = v;
+                lblBonusPerStep.Text = "+" + v.ToString("0.00", CultureInfo.InvariantCulture) + " %";
+                suppressBonusSync = false;
+                updateCalcPreview();
+            }
+        };
+        txtBonusStepPlayers.TextChanged += delegate { updateCalcPreview(); };
+
+        // Sounds & Audio events
+        sldSfxVol.ValueChanged += delegate { lblSfxVol.Text = ((int)sldSfxVol.Value) + " %"; };
+        sldBgmVol.ValueChanged += delegate { lblBgmVol.Text = ((int)sldBgmVol.Value) + " %"; };
+        btnStopAllSounds.Click += delegate
+        {
+            StopAllAudio();
+            txtStatus.Text = "⏹ Alle Sounds & Hintergrundmusik gestoppt.";
+        };
+
+        Action<TextBox, string, string, string, bool, string> wireSoundSlot = delegate(TextBox targetBox, string browseBtnName, string testBtnName, string clearBtnName, bool isBgm, string canonicalFileName)
+        {
+            var btnBrowse = (Button)win.FindName(browseBtnName);
+            var btnTest = (Button)win.FindName(testBtnName);
+            var btnClear = (Button)win.FindName(clearBtnName);
+
+            if (btnBrowse != null)
+            {
+                btnBrowse.Click += delegate
+                {
+                    try
+                    {
+                        string audioDir = GetAudioAssetsDirectory();
+                        Directory.CreateDirectory(audioDir);
+
+                        var dlg = new Microsoft.Win32.OpenFileDialog
+                        {
+                            Title = "Audiodatei auswählen (wird in data\\assets\\audio\\ gespeichert)",
+                            Filter = "Audio-Dateien (*.mp3;*.wav;*.wma;*.m4a;*.aac)|*.mp3;*.wav;*.wma;*.m4a;*.aac|Alle Dateien (*.*)|*.*",
+                            CheckFileExists = true,
+                            InitialDirectory = audioDir
+                        };
+                        string existing = ResolveAudioFilePath(targetBox.Text);
+                        if (!string.IsNullOrEmpty(existing))
+                        {
+                            string dirPath = Path.GetDirectoryName(existing);
+                            if (!string.IsNullOrEmpty(dirPath) && Directory.Exists(dirPath))
+                                dlg.InitialDirectory = dirPath;
+                        }
+                        if (dlg.ShowDialog(win) == true)
+                        {
+                            string srcFull = Path.GetFullPath(dlg.FileName);
+                            string audioDirFull = Path.GetFullPath(audioDir).TrimEnd('\\') + "\\";
+                            if (srcFull.StartsWith(audioDirFull, StringComparison.OrdinalIgnoreCase))
+                            {
+                                string rel = RelativeAudioPrefix + Path.GetFileName(srcFull);
+                                targetBox.Text = rel;
+                                txtStatus.Text = "🎵 Audiodatei gewählt: " + rel;
+                            }
+                            else
+                            {
+                                string ext = Path.GetExtension(srcFull);
+                                string targetName = !string.IsNullOrWhiteSpace(canonicalFileName)
+                                    ? (Path.GetFileNameWithoutExtension(canonicalFileName) + (string.IsNullOrEmpty(ext) ? ".mp3" : ext.ToLowerInvariant()))
+                                    : Path.GetFileName(srcFull);
+                                string destFull = Path.Combine(audioDir, targetName);
+                                File.Copy(srcFull, destFull, true);
+                                string rel = RelativeAudioPrefix + targetName;
+                                targetBox.Text = rel;
+                                txtStatus.Text = "🎵 Kopiert & gespeichert: " + rel;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        txtStatus.Text = "⚠️ Dateiauswahl fehlgeschlagen: " + SanitizeLogText(ex.Message);
+                    }
+                };
+            }
+
+            if (btnTest != null)
+            {
+                btnTest.Click += delegate
+                {
+                    string raw = (targetBox.Text ?? "").Trim().Trim('"');
+                    if (string.IsNullOrEmpty(raw))
+                    {
+                        txtStatus.Text = "ℹ️ Kein Sound-Pfad hinterlegt.";
+                        return;
+                    }
+                    string resolved = ResolveAudioFilePath(raw);
+                    if (!File.Exists(resolved))
+                    {
+                        txtStatus.Text = "⚠️ Datei nicht gefunden in data\\assets\\audio\\: " + Path.GetFileName(resolved);
+                        return;
+                    }
+                    int vol = isBgm ? (int)sldBgmVol.Value : (int)sldSfxVol.Value;
+                    PreviewAudioFile(resolved, vol, isBgm);
+                    txtStatus.Text = (isBgm ? "🔁 BGM-Vorschau läuft: " : "▶ SFX-Vorschau: ") + Path.GetFileName(resolved);
+                };
+            }
+
+            if (btnClear != null)
+            {
+                btnClear.Click += delegate
+                {
+                    targetBox.Text = "";
+                    txtStatus.Text = "✕ Sound-Pfad geleert.";
+                };
+            }
+        };
+
+        wireSoundSlot(txtSndStart, "BtnBrowseSndStart", "BtnTestSndStart", "BtnClearSndStart", false, DefaultSoundStartFile);
+        wireSoundSlot(txtSndAbort, "BtnBrowseSndAbort", "BtnTestSndAbort", "BtnClearSndAbort", false, DefaultSoundAbortFile);
+        wireSoundSlot(txtSndSuccess, "BtnBrowseSndSuccess", "BtnTestSndSuccess", "BtnClearSndSuccess", false, DefaultSoundSuccessFile);
+        wireSoundSlot(txtSndPartial, "BtnBrowseSndPartial", "BtnTestSndPartial", "BtnClearSndPartial", false, DefaultSoundPartialFile);
+        wireSoundSlot(txtSndFailed, "BtnBrowseSndFailed", "BtnTestSndFailed", "BtnClearSndFailed", false, DefaultSoundFailedFile);
+        wireSoundSlot(txtSndBgmWaiting, "BtnBrowseSndBgmWaiting", "BtnTestSndBgmWaiting", "BtnClearSndBgmWaiting", true, DefaultSoundBgmWaitingFile);
+        wireSoundSlot(txtSndBgmHeist, "BtnBrowseSndBgmHeist", "BtnTestSndBgmHeist", "BtnClearSndBgmHeist", true, DefaultSoundBgmHeistFile);
+        wireSoundSlot(txtSndBgmGetaway, "BtnBrowseSndBgmGetaway", "BtnTestSndBgmGetaway", "BtnClearSndBgmGetaway", true, DefaultSoundBgmGetawayFile);
 
         // Tab 2 radio card events
         rbPtsSb.Checked += delegate { updateProviderState(); };
@@ -6086,6 +7416,72 @@ public class CPHInline
         if (listMsgs.Items.Count > 0) listMsgs.SelectedIndex = 0;
 
         // Tab 4 events
+        Action refreshTokenStatus = delegate
+        {
+            try
+            {
+                string tokenPath = Path.Combine(GetDataDirectory(), GitHubTokenFileName);
+                if (File.Exists(tokenPath))
+                {
+                    string raw = File.ReadAllText(tokenPath, Encoding.UTF8).Trim();
+                    if (raw.StartsWith(DpapiSecretPrefix, StringComparison.Ordinal))
+                    {
+                        txtTokenStatus.Text = "🔒 Gespeichert in data\\github_token.txt (Windows DPAPI verschlüsselt)";
+                        txtTokenStatus.Foreground = brush(74, 222, 128);
+                        return;
+                    }
+                    if (!string.IsNullOrEmpty(raw))
+                    {
+                        txtTokenStatus.Text = "⚠️ Klartext in data\\github_token.txt gefunden (wird beim Prüfen migriert)";
+                        txtTokenStatus.Foreground = brush(252, 211, 77);
+                        return;
+                    }
+                }
+                string envTok = Environment.GetEnvironmentVariable(GitHubTokenEnvVar);
+                if (!string.IsNullOrWhiteSpace(envTok))
+                {
+                    txtTokenStatus.Text = "🌐 Aktiv über Umgebungsvariable " + GitHubTokenEnvVar;
+                    txtTokenStatus.Foreground = brush(134, 239, 172);
+                    return;
+                }
+                txtTokenStatus.Text = "Kein Token hinterlegt (nur für private Repos oder höhere API-Limits nötig)";
+                txtTokenStatus.Foreground = brush(154, 154, 176);
+            }
+            catch { }
+        };
+        try { GetOptionalGitHubToken(); } catch { }
+        refreshTokenStatus();
+
+        btnSaveToken.Click += delegate
+        {
+            string entered = StripControlChars(pwdGitHubToken.Password ?? "").Trim();
+            if (string.IsNullOrEmpty(entered))
+            {
+                MessageBox.Show(win, "Bitte einen gültigen GitHub-Token eingeben (oder 'Entfernen' klicken).", "GitHub-Token", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (SaveSecretFile(GitHubTokenFileName, entered))
+            {
+                pwdGitHubToken.Password = "";
+                refreshTokenStatus();
+                txtStatus.Text = "🔒 GitHub-Token DPAPI-verschlüsselt gespeichert.";
+            }
+            else
+            {
+                MessageBox.Show(win, "Token konnte nicht gespeichert werden. Details siehe Streamer.bot-Log.", "Fehler", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        };
+
+        btnClearToken.Click += delegate
+        {
+            if (SaveSecretFile(GitHubTokenFileName, ""))
+            {
+                pwdGitHubToken.Password = "";
+                refreshTokenStatus();
+                txtStatus.Text = "🗑️ GitHub-Token entfernt.";
+            }
+        };
+
         Action<string> styleUpdateBanner = delegate(string state)
         {
             if (state == "ok")
@@ -6154,7 +7550,23 @@ public class CPHInline
                             string remoteText = string.IsNullOrEmpty(rawRemote)
                                 ? "unbekannt"
                                 : (rawRemote.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? rawRemote : ("v" + rawRemote));
-                            txtUpdBannerRemote.Text = "Remote-Version: " + remoteText;
+                            string _uRemClean = (remoteText ?? "").Trim();
+                            if (_uRemClean.StartsWith("vdev-", StringComparison.OrdinalIgnoreCase)) _uRemClean = _uRemClean.Substring(1);
+                            bool _uIsDev = (rbChanDev != null && rbChanDev.IsChecked == true) || _uRemClean.StartsWith("dev-", StringComparison.OrdinalIgnoreCase);
+                            if (_uIsDev)
+                            {
+                                string _uRemSha = _uRemClean.StartsWith("dev-", StringComparison.OrdinalIgnoreCase) ? _uRemClean.Substring(4).Trim() : ((_uRemClean.LastIndexOf('(') >= 0 && _uRemClean.LastIndexOf(')') > _uRemClean.LastIndexOf('(') + 1) ? _uRemClean.Substring(_uRemClean.LastIndexOf('(') + 1, _uRemClean.LastIndexOf(')') - _uRemClean.LastIndexOf('(') - 1).Trim() : _uRemClean); if (_uRemSha.Length > 7) _uRemSha = _uRemSha.Substring(0, 7);
+                                string _uLocSha = "";
+                                try { _uLocSha = (CPH.GetGlobalVar<string>(VarInstalledDevSha, true) ?? "").Trim(); } catch { }
+                                string _uLocShort = _uLocSha.Length >= 7 ? _uLocSha.Substring(0, 7).ToLowerInvariant() : (_uLocSha.Length > 0 ? _uLocSha.ToLowerInvariant() : "unbekannt");
+                                txtUpdBannerVer.Text = "v" + ScriptVersion + " • Commit " + _uLocShort + " (DEV)";
+                                txtUpdBannerRemote.Text = "Remote-Version: v" + ScriptVersion + " • Commit " + _uRemSha + " (DEV)";
+                            }
+                            else
+                            {
+                                txtUpdBannerVer.Text = "v" + ScriptVersion + " (STABLE)";
+                                txtUpdBannerRemote.Text = "Remote-Version: " + (_uRemClean == "unbekannt" || _uRemClean.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? _uRemClean : ("v" + _uRemClean));
+                            }
                             if (res.UpdateAvailable)
                             {
                                 styleUpdateBanner("outdated");
@@ -6191,12 +7603,28 @@ public class CPHInline
             runAsyncUpdateCheck(rbChanDev.IsChecked == true ? "dev" : "stable", true);
         };
 
+        Action saveCurrentSettings = null;
+
         btnDlUpdate.Click += delegate
         {
             string selChan = rbChanDev.IsChecked == true ? "dev" : "stable";
             UpdateDownloadResult dl = DownloadUpdatePackageCore(selChan, true, false, true);
-            MessageBox.Show(win, dl.Message, dl.Success ? "Update heruntergeladen" : "Update fehlgeschlagen", MessageBoxButton.OK, dl.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
             txtStatus.Text = dl.Message;
+            if (dl.Success)
+            {
+                if (saveCurrentSettings != null) saveCurrentSettings();
+                MessageBox.Show(
+                    win,
+                    "Update " + dl.TargetVersion + " gespeichert (" + FormatChatSafePath(dl.FilePath, false) + ") & in Zwischenablage kopiert!\n\nIn Streamer.bot: Import → Strg+V → Overwrite Existing → Import.\n\nAlle Einstellungen wurden gespeichert und dieses Fenster wird jetzt automatisch geschlossen, damit der Import in Streamer.bot nicht hängt.",
+                    "Update heruntergeladen",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                win.Close();
+            }
+            else
+            {
+                MessageBox.Show(win, dl.Message, "Update fehlgeschlagen", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         };
 
         btnRollback.Click += delegate
@@ -6218,9 +7646,23 @@ public class CPHInline
             applyChanBadge("stable");
 
             UpdateDownloadResult dl = DownloadUpdatePackageCore("stable", true, false, true);
-            MessageBox.Show(win, dl.Message, dl.Success ? "Stable Rollback bereit" : "Rollback fehlgeschlagen", MessageBoxButton.OK, dl.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
             txtUpdBannerStatus.Text = dl.Message;
             txtStatus.Text = dl.Message;
+            if (dl.Success)
+            {
+                if (saveCurrentSettings != null) saveCurrentSettings();
+                MessageBox.Show(
+                    win,
+                    "Rollback auf " + dl.TargetVersion + " gespeichert (" + FormatChatSafePath(dl.FilePath, false) + ") & in Zwischenablage kopiert!\n\nIn Streamer.bot: Import → Strg+V → Overwrite Existing → Import.\n\nAlle Einstellungen wurden gespeichert und dieses Fenster wird jetzt automatisch geschlossen, damit der Import in Streamer.bot nicht hängt.",
+                    "Stable Rollback bereit",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                win.Close();
+            }
+            else
+            {
+                MessageBox.Show(win, dl.Message, "Rollback fehlgeschlagen", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         };
 
         btnOpenUpdDir.Click += delegate { OpenDirectoryInExplorer(GetUpdateOutputDirectory()); };
@@ -6556,14 +7998,18 @@ public class CPHInline
             txtStatus.Text = "Standardwerte geladen — zum Übernehmen auf 'Speichern' klicken.";
         };
 
-        btnSave.Click += delegate
+        saveCurrentSettings = delegate
         {
             if (!TryConvertToLong(txtMinBet.Text, out long minB) || minB < 1) minB = 50;
             if (!TryConvertToLong(txtMaxBet.Text, out long maxB) || maxB < minB) maxB = Math.Max(minB, 2000);
             if (!TryConvertToInt(txtMinPart.Text, out int minP) || minP < 1) minP = 1;
             if (!TryConvertToDouble(txtMult.Text, out double mult) || mult <= 0) mult = 1.8;
             if (!TryConvertToInt(txtJoinTime.Text, out int joinT) || joinT < 1) joinT = 120;
+            if (!TryConvertToInt(txtHeistDuration.Text, out int heistDur) || heistDur < 0) heistDur = 0;
+            if (!TryConvertToInt(txtGetawayDuration.Text, out int getawayDur) || getawayDur < 0) getawayDur = 0;
             if (!TryConvertToInt(txtCooldown.Text, out int cd) || cd < 0) cd = 600;
+            double bonusPerStep = TryConvertToDouble(txtBonusPerStep.Text, out double parsedBonus) ? ClampSurvivalBonus(parsedBonus) : ClampSurvivalBonus(sldBonusPerStep.Value);
+            if (!TryConvertToInt(txtBonusStepPlayers.Text, out int bonusStepPlayers) || bonusStepPlayers < 1) bonusStepPlayers = 1;
             if (!TryConvertToInt(txtApiTimeout.Text, out int apiT) || apiT < 1000) apiT = 7000;
             if (!TryConvertToLong(txtDefPts.Text, out long defPts) || defPts < 0) defPts = 1000;
 
@@ -6572,11 +8018,27 @@ public class CPHInline
             working.MinParticipants = minP;
             working.WinMultiplier = mult;
             working.JoinTime = joinT;
+            working.HeistDuration = heistDur;
+            working.GetawayDuration = getawayDur;
             working.Cooldown = cd;
             working.ChanceBroadcaster = (int)sldBc.Value;
             working.ChanceMod = (int)sldMod.Value;
             working.ChanceVip = (int)sldVip.Value;
             working.ChanceUser = (int)sldUser.Value;
+            working.SurvivalBonusPerStep = bonusPerStep;
+            working.SurvivalBonusStepPlayers = bonusStepPlayers;
+
+            working.SoundsEnabled = chkSoundsEnabled.IsChecked == true;
+            working.SoundSfxVolume = (int)sldSfxVol.Value;
+            working.SoundBgmVolume = (int)sldBgmVol.Value;
+            working.SoundStart = (txtSndStart.Text ?? "").Trim().Trim('"');
+            working.SoundAbort = (txtSndAbort.Text ?? "").Trim().Trim('"');
+            working.SoundSuccess = (txtSndSuccess.Text ?? "").Trim().Trim('"');
+            working.SoundPartial = (txtSndPartial.Text ?? "").Trim().Trim('"');
+            working.SoundFailed = (txtSndFailed.Text ?? "").Trim().Trim('"');
+            working.SoundBgmWaiting = (txtSndBgmWaiting.Text ?? "").Trim().Trim('"');
+            working.SoundBgmHeist = (txtSndBgmHeist.Text ?? "").Trim().Trim('"');
+            working.SoundBgmGetaway = (txtSndBgmGetaway.Text ?? "").Trim().Trim('"');
 
             working.PointsSystem = rbPtsSe.IsChecked == true ? "streamelements" : "streamerbot";
             working.WordPoints = (txtWordPoints.Text ?? "").Trim();
@@ -6612,6 +8074,7 @@ public class CPHInline
                 MessageBox.Show(win, "Fehler beim Speichern von settings.json. Details im Streamer.bot-Log.", "Speicherfehler", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         };
+        btnSave.Click += delegate { saveCurrentSettings(); };
 
         return win;
     }
