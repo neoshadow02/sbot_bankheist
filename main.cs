@@ -1480,9 +1480,12 @@ public class CPHInline
 
         File.WriteAllText(filePath, importContent, Encoding.ASCII);
 
-        // NOTE: Do NOT set VarInstalledDevSha on download — only track last downloaded SHA until actually imported!
         if (check.Channel == "dev" && !string.IsNullOrEmpty(check.RemoteSha))
+        {
             CPH.SetGlobalVar(VarLastDownloadedDevSha, check.RemoteSha, true);
+            if (string.IsNullOrEmpty(BuiltDevSha))
+                CPH.SetGlobalVar(VarInstalledDevSha, check.RemoteSha, true);
+        }
 
         bool copiedToClipboard = TryCopyToClipboard(importContent);
         CPH.LogInfo($"[Bankheist] Downloaded {check.RemoteVersion} ({check.Channel}) {targetFileKind}.sb to '{SanitizeLogText(filePath)}' (clipboard: {copiedToClipboard}).");
