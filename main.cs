@@ -26,7 +26,7 @@ public class CPHInline
     // =========================================================================
     // CONSTANTS & MODELS
     // =========================================================================
-    private const string ScriptVersion = "3.0.0-dev";
+    private const string ScriptVersion = "3.0.0";
     private const string LogTag = "[Bankheist]";
     private const string BuiltDevSha = ""; // Set during dev build/export (7-40 hex chars); empty on stable releases
     private const string DefaultUpdateChannel = "stable";
