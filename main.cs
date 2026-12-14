@@ -1309,8 +1309,7 @@ public class CPHInline
                 if (!string.IsNullOrEmpty(BuiltDevSha))
                     CPH.SetGlobalVar(VarInstalledDevSha, BuiltDevSha.Trim().ToLowerInvariant(), true);
 
-                bool isCurrentlyDev = ScriptVersion.IndexOf("-dev", StringComparison.OrdinalIgnoreCase) >= 0;
-                bool updateAvailable = !isCurrentlyDev || string.IsNullOrEmpty(installedSha) || !installedSha.StartsWith(shortSha, StringComparison.OrdinalIgnoreCase);
+                bool updateAvailable = string.IsNullOrEmpty(installedSha) || !installedSha.StartsWith(shortSha, StringComparison.OrdinalIgnoreCase);
 
                 CPH.SetGlobalVar(VarLatestDevSha, shortSha, true);
                 CPH.SetGlobalVar(VarLatestVersion, "dev-" + shortSha, true);
