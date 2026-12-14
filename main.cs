@@ -1305,7 +1305,7 @@ public class CPHInline
 
                 string installedSha = !string.IsNullOrEmpty(BuiltDevSha)
                     ? BuiltDevSha.Trim().ToLowerInvariant()
-                    : GetGlobalStringRaw(VarInstalledDevSha).Trim().ToLowerInvariant();
+                    : GetGlobalStringRaw(VarInstalledDevSha).Trim().ToLowerInvariant(); if (installedSha.Length > 7) installedSha = installedSha.Substring(0, 7);
                 if (!string.IsNullOrEmpty(BuiltDevSha))
                     CPH.SetGlobalVar(VarInstalledDevSha, BuiltDevSha.Trim().ToLowerInvariant(), true);
 
