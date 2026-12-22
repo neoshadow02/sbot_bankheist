@@ -8,7 +8,7 @@
   "description": "Interaktives Chat-Minigame (Banküberfall) mit Gruppen-Chancen, Cooldowns, Rängen und mehrsprachigen Story-Texten.",
   "author": "neoshadow02",
   "license": "MIT",
-  "version": "3.0.1",
+  "version": "3.1.0",
   "visibility": "public",
   "minStreamerBotVersion": "1.0.7",
   "requires": {

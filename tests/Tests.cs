@@ -115,6 +115,12 @@ public class MockCPHBase
     public Dictionary<string, object> args = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
 }
 
+public class TestableBankheist : CPHInline
+{
+    public string MockOsCulture = "de-DE";
+    protected override string GetOsCultureName() { return MockOsCulture; }
+}
+
 public static class Program
 {
     private static void Assert(bool cond, string msg)
@@ -125,7 +131,7 @@ public static class Program
 
     public static int Main()
     {
-        var plugin = new CPHInline();
+        var plugin = new TestableBankheist();
         Assert(plugin != null, "sbot_bankheist CPHInline instantiated");
 
         var executeMethod = typeof(CPHInline).GetMethod("Execute", BindingFlags.Public | BindingFlags.Instance);
@@ -133,6 +139,24 @@ public static class Program
 
         var saveMethod = typeof(CPHInline).GetMethod("SaveSettingsWithBackup", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
         Assert(saveMethod != null, "sbot_bankheist SaveSettingsWithBackup() method exists");
+
+        var detectMethod = typeof(CPHInline).GetMethod("DetectSystemLanguage", BindingFlags.NonPublic | BindingFlags.Instance);
+        var resolveMethod = typeof(CPHInline).GetMethod("ResolveGuiLanguage", BindingFlags.NonPublic | BindingFlags.Instance);
+        var uiTextMethod = typeof(CPHInline).GetMethod("UiText", BindingFlags.NonPublic | BindingFlags.Instance);
+        Assert(detectMethod != null && resolveMethod != null && uiTextMethod != null, "GUI i18n methods exist");
+
+        plugin.MockOsCulture = "de-DE";
+        Assert((string)detectMethod.Invoke(plugin, null) == "de", "OS culture de-DE -> de");
+        plugin.MockOsCulture = "es-MX";
+        Assert((string)detectMethod.Invoke(plugin, null) == "es", "OS culture es-MX -> es");
+        plugin.MockOsCulture = "pt-BR";
+        Assert((string)detectMethod.Invoke(plugin, null) == "pt-br", "OS culture pt-BR -> pt-br");
+        plugin.MockOsCulture = "ja-JP";
+        Assert((string)detectMethod.Invoke(plugin, null) == "en", "OS culture ja-JP -> en fallback");
+
+        Assert((string)resolveMethod.Invoke(plugin, new object[] { "custom" }) == "en", "custom mode resolves GUI to en");
+        Assert((string)uiTextMethod.Invoke(plugin, new object[] { "footer.save", "en" }) == "💾 Save", "UiText en footer.save");
+        Assert((string)uiTextMethod.Invoke(plugin, new object[] { "footer.save", "de" }) == "💾 Speichern", "UiText de footer.save");
 
         Console.WriteLine("ALL sbot_bankheist TESTS PASSED!");
         return 0;
